@@ -13,6 +13,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/config"
+	"policygate/gateway/internal/panel/nodeparser"
 	"policygate/gateway/pkg/render"
 )
 
@@ -51,6 +52,9 @@ func kind(m api.M) string {
 			return k
 		}
 	}
+	if conditional(m) {
+		return "advanced"
+	}
 	return "unknown"
 }
 
@@ -68,6 +72,12 @@ type Result struct {
 }
 
 func (c *Result) bad(s string, a ...any) { c.Errors = append(c.Errors, fmt.Sprintf(s, a...)) }
+
+// NodeDetours supplies the node editor with the same normalized groups used
+// for publishing, independently of unrelated draft validation errors.
+func NodeDetours(p api.M, nodes []api.M) render.DetourReport {
+	return render.AnalyzeDetours(Compile(p).Rules, nodes)
+}
 
 func (c *Result) list(m api.M, k string, required bool) []any {
 	a, ok := m[k].([]any)
@@ -124,6 +134,13 @@ func (c *Result) probe(m api.M, t string) api.M {
 // Compile accepts an optional snapshot of enabled outbounds. Policy-only
 // callers can validate group names without access to private node data.
 func Compile(p api.M, snapshot ...[]api.M) Result {
+	if len(snapshot) == 0 {
+		return compile(p, nil)
+	}
+	return compile(p, &nodeparser.Inventory{Nodes: snapshot[0]})
+}
+
+func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 	c := Result{Errors: []string{}, Warnings: []string{}}
 	devices := map[string]bool{}
 	for k, v := range c.object(p, "devices") {
@@ -229,6 +246,10 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 		switch k {
 		case "custom":
 			maps.Copy(r, c.object(m, k))
+			// Only validated route-level fields may constrain a remote rule set.
+			for _, key := range conditions {
+				delete(r, key)
+			}
 			r["tag"] = tag
 			r["type"] = k
 			if api.S(api.Obj(r["urls"]), "singbox") == "" {
@@ -245,6 +266,8 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 					r[f] = a
 				}
 			}
+		case "advanced":
+			// Native conditions need no rule set.
 		case "unknown":
 			c.bad("routes[%d] 无法识别", i)
 			continue
@@ -266,7 +289,10 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 			}
 			def = api.M{"type": k, "tag": tag, "rules": []any{payload}}
 		}
-		register(tag, def)
+		if k != "advanced" {
+			register(tag, def)
+		}
+		c.conditions(m, r, i)
 		r["outbound"] = t
 		if m["surge"] != nil {
 			r["surge"] = c.object(m, "surge")
@@ -291,6 +317,13 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 		"final":         final,
 	}
 	settings := api.Obj(c.Rules["settings"])
+	for _, key := range []string{"bittorrent_direct", "block_quic"} {
+		if value, exists := settings[key]; exists {
+			if _, ok := value.(bool); !ok {
+				c.bad("settings.%s 必须是布尔值", key)
+			}
+		}
+	}
 	const key = "ruleset_download_detour"
 	d := api.S(settings, key)
 	if raw, exists := settings[key]; exists {
@@ -299,12 +332,39 @@ func Compile(p api.M, snapshot ...[]api.M) Result {
 		}
 	}
 	settings[key] = d
-	if len(snapshot) > 0 {
-		c.downloadOptions = render.ResolveDownloadTargets(c.Rules, snapshot[0])
+	if snapshot != nil {
+		nodes := snapshot.Nodes
+		if slices.ContainsFunc(nodes, func(n api.M) bool {
+			_, ok := n["detour"]
+			return ok
+		}) {
+			report := render.AnalyzeDetours(c.Rules, nodes)
+			c.downloadOptions = report.Targets
+			skipped := 0
+			for _, n := range nodes {
+				tag := api.S(n, "tag")
+				if issue := report.Problems[tag]; issue != "" {
+					if snapshot.Subscribed[tag] {
+						skipped++
+						continue
+					}
+					c.Errors = append(c.Errors, issue)
+				}
+				if via := api.S(n, "detour"); via != "" {
+					used[via] = true
+				}
+			}
+			if skipped > 0 {
+				c.Warnings = append(c.Warnings, fmt.Sprintf("外部订阅中有 %d 个节点的前置中转不可用或形成循环依赖，已在渲染时跳过", skipped))
+			}
+			c.Warnings = append(c.Warnings, report.Warnings...)
+		} else {
+			c.downloadOptions = render.ResolveDownloadTargets(c.Rules, nodes)
+		}
 	}
 	if d != "" && norm(d) != direct {
 		valid, single := known[d] || d == "GLOBAL" || d == "🍃 延迟辅助", false
-		if len(snapshot) > 0 {
+		if snapshot != nil {
 			valid, single = c.downloadOptions.DownloadTarget(d)
 		}
 		if !valid || d == "REJECT" {

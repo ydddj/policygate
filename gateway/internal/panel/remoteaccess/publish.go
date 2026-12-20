@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"policygate/gateway/internal/panel/api"
+	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/gwdriver"
 )
 
@@ -23,6 +24,7 @@ var uncertain = errors.New("RA_PUBLISH_UNCERTAIN_LOCKED")
 var denied = errors.New("RA_REVOKED_CREDENTIAL_IN_ARTIFACT")
 
 type Plan struct {
+	Tailscale                          Tailscale `json:"-"`
 	Config, Server, Binding, rev, base M
 	Devices                            map[string]M
 	scope                              map[string][]M
@@ -320,13 +322,23 @@ func (a *Service) Publish(ctx context.Context, p *Plan, i M, rendered map[string
 		return nil, uncertain
 	}
 	gen := generation()
-	raw := rendered["singbox"]
-	sha := digest([]byte(raw))
+	// Keep the immutable generation digest separate from the exact bytes
+	// verified on the gateway, including across crash reconciliation.
+	raw, err := devices.Overlay(a.State, []byte(rendered["singbox"]))
+	if err != nil {
+		return nil, err
+	}
+	raw, err = GatewayConfig(raw, p.Tailscale, obj(i["singbox_compat"]))
+	if err != nil {
+		return nil, err
+	}
+	sha := digest(raw)
 	maps.Copy(i, M{
 		"intent_id":                   "intent-" + api.ID(),
 		"status":                      "pending",
 		"generation":                  gen,
-		"candidate_sha256":            sha,
+		"candidate_sha256":            digest([]byte(rendered["singbox"])),
+		"gateway_sha256":              sha,
 		"previous_active_generation":  p.base["active_generation"],
 		"previous_active_sha256":      p.base["active_sha256"],
 		"gateway_previous_generation": str(pre, "generation"),
@@ -348,7 +360,7 @@ func (a *Service) Publish(ctx context.Context, p *Plan, i M, rendered map[string
 	if e = a.begin(p, i, rendered); e != nil {
 		return nil, e
 	}
-	req := p.payload(raw)
+	req := p.payload(string(raw))
 	maps.Copy(req, M{"generation": gen, "commit_sha": "ra:" + gen, "verify_timeout_sec": 10, "expected_active_sha256": i["gateway_previous_sha256"]})
 	out, applyErr := p.driver.Call(ctx, "POST", "/v1/apply", req)
 	post, _ := p.driver.Call(ctx, "GET", prefix+"status", nil)
@@ -422,7 +434,7 @@ func (a *Service) finish(i, meta M) (M, error) {
 			"ok":            true,
 			"applied_at":    now(),
 			"generation":    gen,
-			"active_sha256": i["candidate_sha256"],
+			"active_sha256": api.Default(i["gateway_sha256"], i["candidate_sha256"]),
 		}
 		var err error
 		m, err = a.Install(i, idx, sync)
@@ -476,7 +488,7 @@ func (a *Service) Reconcile(ctx context.Context) {
 	if canonical(i) != canonical(a.load("intent")) || a.load("active")["emergency_disabled"] == true {
 		return
 	}
-	if ready(g) && boundCert(g, str(i, "expected_cert_leaf_sha256"), str(obj(i["candidate_config"]), "fqdn")) && g["generation"] == i["generation"] && g["active_sha256"] == i["candidate_sha256"] {
+	if ready(g) && boundCert(g, str(i, "expected_cert_leaf_sha256"), str(obj(i["candidate_config"]), "fqdn")) && g["generation"] == i["generation"] && g["active_sha256"] == api.Default(i["gateway_sha256"], i["candidate_sha256"]) {
 		// Older journals pinned only the leaf. Recover its source from the
 		// verified live binding, since the current ACME index may have advanced.
 		if str(i, "expected_cert_leaf_sha256") != "" && str(i, "expected_cert_source_generation") == "" {
@@ -531,7 +543,11 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 			return fail()
 		}
 	}
-	if p.Validate(ctx, raw) != nil {
+	raw, e = devices.Overlay(a.State, raw)
+	if e == nil {
+		raw, e = RecheckGateway(raw, a.Kernel)
+	}
+	if e != nil || p.Validate(ctx, raw) != nil {
 		return fail()
 	}
 	pre, e := p.driver.Call(ctx, "GET", prefix+"status", nil)
@@ -542,6 +558,11 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 	ok := a.guard(p) && !pending(a.load("intent")) && m["commit_sha"] == a.Manifest()["commit_sha"]
 	a.unlock()
 	if !ok {
+		return fail()
+	}
+	ts, _ := LoadTailscale(a.SecretsDir)
+	raw, e = GatewayConfig(raw, ts, obj(m["singbox_compat"]))
+	if e != nil {
 		return fail()
 	}
 	b := p.payload(string(raw))
@@ -567,7 +588,7 @@ func (a *Service) Reapply(ctx context.Context, m, policy M) (M, *api.Failure) {
 		return fail()
 	}
 	if e != nil || out["applied"] != true || !ready(post) || !boundCert(post, p.leaf, str(p.Config, "fqdn")) ||
-		post["active_sha256"] != p.base["active_sha256"] || post["generation"] != gen {
+		post["active_sha256"] != digest(raw) || post["generation"] != gen {
 		return fail()
 	}
 	meta := p.driver.Metadata()
@@ -596,6 +617,14 @@ func boundCert(g M, leaf, fq string) bool {
 func (a *Service) DraftChanged() bool {
 	a.Remote.RLock()
 	defer a.Remote.RUnlock()
+	ts, err := LoadTailscale(a.SecretsDir)
+	var expected string
+	if ts.Enabled && a.Kernel != nil && a.Kernel.CachedFeature("tailscale_endpoint") {
+		expected = ts.Fingerprint()
+	}
+	if err != nil || expected != str(obj(a.Manifest()["singbox_compat"]), "tailscale_fingerprint") {
+		return true
+	}
 	d, active := a.load("draft"), a.load("active")
 	return pending(a.load("intent")) || active["emergency_disabled"] == true || (d["enabled"] == true || a.PrivateIsolation() || obj(d["legacy_takeover"])["taken_over"] == true) && canonical(d) != canonical(active["config"])
 }

@@ -30,7 +30,14 @@ export interface CustomRuleConfig {
   };
 }
 
+export type SniffProtocol = "bittorrent" | "quic" | "tls" | "http" | "dns" | "ssh" | "stun" | "dtls" | "rdp";
+
 export interface RouteRule {
+  ip_cidr?: string[];
+  port?: number[];
+  port_range?: string[];
+  protocol?: SniffProtocol[];
+  network?: "tcp" | "udp";
   tag?: string;
   geosite?: string;
   geoip?: string;
@@ -93,6 +100,8 @@ export interface PolicyDnsConfig {
 }
 
 export interface PolicySettings {
+  bittorrent_direct?: boolean;
+  block_quic?: boolean;
   gh_proxy?: string;
   ruleset_download_detour?: string;
   [k: string]: unknown;
@@ -124,6 +133,7 @@ export interface ConflictFinding {
 }
 
 export interface RouteMeta {
+  singbox_only?: boolean;
   index: number;
   surge_ok: boolean;
   surge_source: string;
@@ -177,6 +187,40 @@ export interface MatchingRulesetItem {
   surge_list: string | null;
   surge_builtin: boolean;
   needs_explicit_surge: boolean;
+}
+
+interface DiagnosticStep {
+  available: boolean;
+  latency_ms: number;
+  error?: string;
+  skipped_reason?: string;
+}
+
+export interface DomainDiagnostics {
+  domain: string;
+  port: number;
+  policy: Partial<DomainTestResponse> & {
+    error?: string;
+    live_group_now?: string;
+    live_exit_node?: string;
+    live_exit_delay_ms?: number | null;
+  };
+  dns: DiagnosticStep & {
+    resolver: string;
+    rcode: string;
+    ips_v4: string[] | null;
+    ips_v6: string[] | null;
+    rewrite_matched: boolean;
+    is_fakeip: boolean;
+  };
+  probe: DiagnosticStep & {
+    ok: boolean;
+    status_code: number;
+    tls_ok: boolean;
+    observed_rule: string;
+    observed_chains: string[] | null;
+  };
+  verdict: { status: "ok" | "warn" | "error"; summary: string };
 }
 
 export interface DomainTestResponse {
@@ -303,9 +347,64 @@ export interface ProbeRulesetResponse {
   suggested_surge_list: string | null;
 }
 
+export interface DetourOption {
+  tag: string;
+  surge: boolean;
+}
+
+export interface DetourOptions {
+  manual: DetourOption[];
+  groups: DetourOption[];
+  subscriptions: DetourOption[];
+}
+
+export interface ServiceProbeResult {
+  id: string;
+  name: string;
+  category: "streaming" | "ai";
+  status: "available" | "limited" | "blocked" | "error";
+  region: string;
+  detail: string;
+  latency_ms: number;
+}
+
+export interface ExitProbeResult {
+  ok: boolean;
+  ip: string;
+  country_code: string;
+  country: string;
+  region: string;
+  city: string;
+  asn: number;
+  org: string;
+  isp: string;
+  probe_latency_ms: number;
+  timestamp: string;
+  path: string[];
+  services: ServiceProbeResult[];
+  speedtest?: {
+    ok: boolean;
+    download_mbps: number;
+    download_mbs: number;
+    bytes: number;
+    duration_ms: number;
+    error: string;
+  };
+}
+
+export interface NodeExitProbeCache {
+  supported: boolean;
+  reason: string;
+  results: Record<string, ExitProbeResult>;
+}
+
 export interface MaskedNode {
+  probe_tag?: string;
   id: string;
   tag: string;
+  effective_tag?: string;
+  detour?: string;
+  detour_status?: { valid: boolean; surge: boolean; message: string };
   type: "trojan" | "vless" | "shadowsocks" | "vmess" | "hysteria2" | "tuic" | "anytls";
   proto_label: string;
   server: string;
@@ -351,6 +450,7 @@ export interface RegionPreview {
 
 export interface NodesResponse {
   nodes: MaskedNode[];
+  detour_options?: DetourOptions;
   regions_preview: RegionPreview[];
   devices: Record<string, DeviceConfig>;
   subscription: {
@@ -568,6 +668,8 @@ export interface GatewayMetadata {
 export interface FeatureFlags {
   deployment_mode?: DeploymentMode;
   gateway_driver?: GatewayDriverKind;
+  dns_provider?: DnsProvider;
+  embedded_gateway?: boolean;
   iptv_enabled: boolean;
   unifi_configured: boolean;
   conn_agents_configured: boolean;
@@ -597,6 +699,7 @@ export interface GatewaySync {
 
 export interface SystemStatus {
   settings_generation?: number;
+  embedded_gateway?: boolean;
   gateway_out_of_sync?: boolean;
   gateway_sync?: GatewaySync | null;
   dirty: boolean;
@@ -694,6 +797,8 @@ export interface SubscriptionSyncResult {
 }
 
 export interface SubscriptionNodePreview {
+  effective_tag?: string;
+  detour?: string;
   tag: string;
   type: string;
   proto_label: string;
@@ -744,7 +849,16 @@ export interface FailoverLogEntry {
   raw: string;
 }
 
+export type ClashMode = "rule" | "global" | "direct";
+
+export interface RuntimeMode {
+  mode: ClashMode | "";
+  supported: boolean;
+}
+
 export interface RuntimeOverview {
+  clash_mode: ClashMode | "";
+  clash_mode_supported: boolean;
   online: boolean;
   version: string | null;
   momo_api_url: string;
@@ -796,6 +910,33 @@ export interface ClashConnectionItem {
   chains: string[];
   rule: string;
   rulePayload?: string;
+}
+
+export interface ClosedConnection extends ConnectionEnrichmentItem {
+  id: string;
+  start: string;
+  closed_at: string;
+  duration_sec: number;
+  download: number;
+  upload: number;
+  network: string;
+  host: string;
+  destination_ip: string;
+  destination_port: string;
+  source_port: string;
+  rule: string;
+  rule_payload: string;
+  chains: string[];
+  inbound_type: string;
+  inbound_name: string;
+  dns_mode: string;
+  process_path?: string;
+}
+
+export interface ClosedConnectionsResponse {
+  connections: ClosedConnection[];
+  total: number;
+  capacity: number;
 }
 
 export interface ClashConnectionsSnapshot {
@@ -1128,6 +1269,10 @@ export interface BuiltinDnsStatus {
   running: boolean;
   listen?: string;
   upstream?: string;
+  fallback_upstreams?: string[];
+  primary_degraded?: boolean;
+  upstreams_source?: "env" | "file";
+  max_fallback_upstreams?: number;
   rewrites_count?: number;
   log_size?: number;
   log_capacity?: number;
@@ -1136,6 +1281,19 @@ export interface BuiltinDnsStatus {
   num_rewritten?: number;
   num_errors?: number;
   avg_processing_time_ms?: number;
+}
+
+export interface BuiltinDnsUpstreamsUpdateRequest {
+  upstream: string;
+  fallback_upstreams: string[];
+}
+
+export interface BuiltinDnsUpstreamsResponse {
+  ok: boolean;
+  upstream: string;
+  fallback_upstreams: string[];
+  upstreams_source: "env" | "file";
+  message?: string;
 }
 
 export interface DnsConfigResponse {
@@ -1216,6 +1374,10 @@ export interface DnsStatusResponse {
   enabled?: boolean;
   listen?: string;
   upstream?: string;
+  fallback_upstreams?: string[];
+  primary_degraded?: boolean;
+  upstreams_source?: "env" | "file";
+  max_fallback_upstreams?: number;
   rewrites_count?: number;
   log_size?: number;
   log_capacity?: number;
@@ -1380,11 +1542,13 @@ export interface RuntimeSettingsResponse {
   sub_fetch_proxy: string;
   conn_agents: ConnAgentEntry[];
   delay_test_url: string;
+  direct_delay_test_url: string;
   diag_domestic_domain: string;
   diag_overseas_domain: string;
   diag_dns_server: string;
   diag_pbr_probe_enabled: boolean | null;
   effective_diag_pbr_probe_enabled: boolean;
+  embedded_gateway?: boolean;
   target_singbox_version?: TargetSingBoxVersion;
   kernel_feature_toggles?: Record<string, boolean>;
   sources: Record<string, SettingSource>;

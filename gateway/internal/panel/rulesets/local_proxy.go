@@ -3,6 +3,7 @@ package rulesets
 import (
 	"encoding/json"
 	"net"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -13,6 +14,40 @@ import (
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/store"
 )
+
+// canUseLocalGatewayLoopback reports whether the panel shares a loopback
+// network namespace with the gateway (embedded AIO or host-network split).
+// A Unix socket alone does not imply shared loopback (bridge containers can
+// mount the UDS volume without sharing host loopback).
+func canUseLocalGatewayLoopback(embedded bool, gatewayAPIURL string) bool {
+	if embedded {
+		return true
+	}
+	raw := strings.TrimSpace(gatewayAPIURL)
+	if !gwdriver.ValidURL(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == "" && ip.IsLoopback()
+	}
+	return false
+}
 
 func localGateway(embedded bool, rt config.Runtime) bool {
 	if rt.DeploymentMode == "client_only" || rt.GatewayDriver != "native_agent" {
@@ -55,6 +90,9 @@ func gatewayInbounds(st *api.State) []any {
 	}
 	st.Live.RUnlock()
 	if live != nil {
+		if live.Inbounds == nil {
+			return []any{}
+		}
 		return live.Inbounds
 	}
 	if overlay, err := st.LoadOverlay(); err == nil && api.Arr(overlay["inbounds"]) != nil {
@@ -65,6 +103,91 @@ func gatewayInbounds(st *api.State) []any {
 		return nil
 	}
 	return fallback.Inbounds
+}
+
+// GatewayListenHost maps a gateway wildcard or loopback listener into the
+// panel's network namespace. A shared control socket need not imply shared
+// loopback, unless the panel is embedded or reaches the gateway API via
+// host loopback (host-network split deployment).
+func GatewayListenHost(embedded bool, rt config.Runtime, listen string) string {
+	sharedLoopback := canUseLocalGatewayLoopback(embedded, rt.GatewayAPIURL)
+	switch listen {
+	case "", "0.0.0.0", "::":
+		if sharedLoopback {
+			return "127.0.0.1"
+		}
+		if gwdriver.ValidURL(rt.GatewayAPIURL) {
+			u, _ := url.Parse(rt.GatewayAPIURL)
+			return u.Hostname()
+		}
+	case "127.0.0.1", "localhost", "::1":
+		if sharedLoopback {
+			return listen
+		}
+	}
+	return ""
+}
+
+// LocalInbounds exposes only gateway listeners reachable from the panel.
+// The proxy URL may include credentials and must never enter a response.
+func LocalInbounds(st *api.State, rt config.Runtime) (local bool, mixed *url.URL, dns string) {
+	if !localGateway(st.Config.Embedded, rt) {
+		return false, nil, ""
+	}
+	list := gatewayInbounds(st)
+	if list == nil && canUseLocalGatewayLoopback(st.Config.Embedded, rt.GatewayAPIURL) {
+		return true, &url.URL{Scheme: "http", Host: "127.0.0.1:7890"}, ""
+	}
+	for _, raw := range list {
+		in := api.Obj(raw)
+		listen := api.S(in, "listen")
+		if listen == "" {
+			listen = "127.0.0.1"
+		}
+		host := GatewayListenHost(st.Config.Embedded, rt, listen)
+		if host == "" {
+			continue
+		}
+		switch {
+		case in["type"] == "mixed" && mixed == nil:
+			if proxy := loopbackProxy([]any{in}); proxy != nil {
+				proxy.Host = net.JoinHostPort(host, proxy.Port())
+				mixed = proxy
+			}
+		case in["tag"] == "dns-in" && in["type"] == "direct":
+			if port := api.Int(in["listen_port"]); port > 0 && port <= 65535 {
+				dns = net.JoinHostPort(host, strconv.Itoa(port))
+			}
+		}
+	}
+	return true, mixed, dns
+}
+
+// localFetchProxy resolves a reachable gateway HTTP/mixed proxy for automatic
+// ruleset fetches, reusing GatewayListenHost so bridge/LAN split panels never
+// mis-probe gateway-only loopback listeners.
+func localFetchProxy(embedded bool, rt config.Runtime, inbounds []any) *url.URL {
+	for _, kind := range []string{"mixed", "http"} {
+		for _, item := range inbounds {
+			in := api.Obj(item)
+			if in["type"] != kind {
+				continue
+			}
+			listen := api.S(in, "listen")
+			if listen == "" {
+				listen = "127.0.0.1"
+			}
+			host := GatewayListenHost(embedded, rt, listen)
+			if host == "" {
+				continue
+			}
+			if u := loopbackProxy([]any{in}); u != nil {
+				u.Host = net.JoinHostPort(host, u.Port())
+				return u
+			}
+		}
+	}
+	return nil
 }
 
 // Only the transport receives the URL. Keep diagnostics limited to Host.

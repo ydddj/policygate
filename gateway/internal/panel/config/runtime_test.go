@@ -76,6 +76,27 @@ func TestRedactor(t *testing.T) {
 	}
 }
 
+func TestNotificationSecretsRedacted(t *testing.T) {
+	cfg := Settings{SecretsDir: t.TempDir()}
+	channels := map[string]map[string]string{
+		"telegram": {"bot_token": "bot-fixture"},
+		"feishu":   {"webhook_url": "https://192.0.2.1/feishu-fixture", "secret": "signing-fixture"},
+		"bark":     {"device_key": "device-fixture"},
+		"webhook":  {"url": "https://192.0.2.1/hook-fixture", "auth_header": "custom-fixture"},
+	}
+	if err := store.WriteJSON(filepath.Join(cfg.SecretsDir, "notifications.json"), channels); err != nil {
+		t.Fatal(err)
+	}
+	redact := cfg.CollectSecrets()
+	for channel, fields := range channels {
+		for field, value := range fields {
+			if redact("delivery "+value) != "delivery ***" {
+				t.Errorf("missing redaction for %s.%s", channel, field)
+			}
+		}
+	}
+}
+
 func TestRedactionBoundaries(t *testing.T) {
 	cfg := Settings{SecretsDir: t.TempDir(), AdminToken: "req"}
 	redact := cfg.CollectSecrets(map[string]any{"secret": "e", "key": "Fi", "password": "配置"})
@@ -149,5 +170,19 @@ func TestRedactionDoesNotFollowKeyLinks(t *testing.T) {
 	}
 	if redact := (Settings{SecretsDir: dir}).CollectSecrets(); redact(marker) != marker {
 		t.Fatal("collected a private key through a symlink")
+	}
+}
+
+func TestDirectDelayURL(t *testing.T) {
+	for raw, want := range map[string]string{"http://example.test/": DefaultDirectDelayTestURL, "": DefaultDirectDelayTestURL, "https://example.test/probe": "https://example.test/probe"} {
+		t.Setenv("DIRECT_DELAY_TEST_URL", raw)
+		cfg, err := Load()
+		if err != nil || cfg.DirectDelayTestURL != want {
+			t.Fatalf("probe %q: %v", raw, err)
+		}
+		rt, err := NewRuntimeSettingsStore(cfg, nil).Preview(map[string]any{"direct_delay_test_url": "http://example.test/"})
+		if err != nil || rt.DirectDelayTestURL != DefaultDirectDelayTestURL {
+			t.Fatal("unsafe override")
+		}
 	}
 }

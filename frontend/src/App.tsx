@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowRight,
   Globe2,
+  MonitorSmartphone,
   Network,
   Rocket,
   Route,
@@ -12,9 +13,12 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { api, type AuthStatus } from "./api/client";
+import { NetworkingGuideModal, type GuideTabId } from "./components/NetworkingGuideModal";
 import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
+import { useRuntimeMode } from "./components/ModeSwitch";
 import { Topbar } from "./components/Topbar";
+import { DevicesCenter } from "./pages/DevicesCenter";
 import { Connections } from "./pages/Connections";
 import { DnsManager } from "./pages/DnsManager";
 import { NodesManager } from "./pages/NodesManager";
@@ -43,6 +47,7 @@ const NAV_ITEMS: { id: TabId; label: string; shortLabel: string; icon: React.Rea
   { id: "overview", label: "实时总览", shortLabel: "总览", icon: <Activity size={16} /> },
   { id: "traffic", label: "流量大盘", shortLabel: "流量", icon: <TrendingUp size={16} /> },
   { id: "connections", label: "实时连接", shortLabel: "连接", icon: <Network size={16} /> },
+  { id: "devices", label: "设备中心", shortLabel: "设备", icon: <MonitorSmartphone size={16} /> },
   { id: "dns", label: "DNS 管理", shortLabel: "DNS", icon: <Shield size={16} /> },
   { id: "rules", label: "路由规则工作台", shortLabel: "规则", icon: <Route size={16} /> },
   { id: "scenes", label: "场景与地区", shortLabel: "场景", icon: <Globe2 size={16} /> },
@@ -54,6 +59,7 @@ export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loginGuideOpen, setLoginGuideOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -71,7 +77,13 @@ export function App() {
   if (!auth) return (
     <main className="p-8 text-center text-sm">
       {error || "正在连接 PolicyGate..."}
-      {error && <button className="pp-btn ml-3" onClick={() => location.reload()}>重试</button>}
+      {error && (
+        <div className="mt-4 flex gap-2 flex-wrap justify-center">
+          <button className="pp-btn" onClick={() => location.reload()}>重试</button>
+          <button className="pp-btn pp-btn-primary" onClick={() => setLoginGuideOpen(true)}>组网与离线排障手册</button>
+          <NetworkingGuideModal open={loginGuideOpen} onClose={() => setLoginGuideOpen(false)} initialTab="rescue" />
+        </div>
+      )}
     </main>
   );
 
@@ -100,18 +112,38 @@ export function App() {
         </label>
         {error && <p role="alert" className="text-sm" style={{ color: "var(--critical-ink)" }}>{error}</p>}
         <button className="pp-btn pp-btn-primary w-full" disabled={busy}>{busy ? "正在登录..." : "登录"}</button>
+        <div className="pt-1 text-center">
+          <button
+            type="button"
+            className="text-xs underline bg-transparent border-0 cursor-pointer"
+            style={{ color: "var(--text-muted)" }}
+            onClick={() => setLoginGuideOpen(true)}
+          >
+            组网与离线排障手册
+          </button>
+        </div>
       </form>
+      <NetworkingGuideModal
+        open={loginGuideOpen}
+        onClose={() => setLoginGuideOpen(false)}
+        initialTab="rescue"
+      />
     </main>
   );
 
-  return <Panel onLogout={auth.auth_required ? async () => {
+  const logout = async () => {
     try {
       await api.logout();
       setAuth({ auth_required: true, authenticated: false });
     } catch {
       window.alert("退出登录失败，请检查网络后重试");
     }
-  } : undefined} />;
+  };
+  return (
+    <ToastProvider>
+      <Panel onLogout={auth.auth_required ? logout : undefined} />
+    </ToastProvider>
+  );
 }
 
 function Panel({ onLogout }: { onLogout?: () => void }) {
@@ -131,6 +163,8 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
   const [showWizardManual, setShowWizardManual] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideInitialTab, setGuideInitialTab] = useState<GuideTabId>("topology");
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState("");
   const [autoOpenVpsModal, setAutoOpenVpsModal] = useState(false);
@@ -422,6 +456,12 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
   const conflictCount = policyData?.conflicts?.length ?? 0;
   const showDirtyBanner = dirty && tab !== "publish" && tab !== "settings";
   const showWizard = !loading && !loadErr && (showWizardManual || Boolean(setupStatus?.needs_setup));
+  const modeControl = useRuntimeMode(
+    !showWizard && !loading && !loadErr &&
+      status?.features?.deployment_mode !== "client_only" &&
+      status?.features?.gateway_configured !== false,
+    tab === "overview"
+  );
 
   const measureNavIndicator = useCallback((allowAnimate: boolean) => {
     const aside = asideRef.current;
@@ -505,22 +545,21 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
   const mobileNavIndex = NAV_ITEMS.findIndex((item) => item.id === tab);
 
-  return (
-    <ToastProvider>
-    {showWizard ? (
-      <SetupWizard
-        onLogout={onLogout}
-        reopenMode={showWizardManual && !setupStatus?.needs_setup}
-        onInventoryChanged={handleWizardInventoryChanged}
-        onCompleted={async () => {
-          setShowWizardManual(false);
-          await refreshAll();
-        }}
-        onCancel={() => setShowWizardManual(false)}
-      />
-    ) : (
+  return showWizard ? (
+    <SetupWizard
+      onLogout={onLogout}
+      reopenMode={showWizardManual && !setupStatus?.needs_setup}
+      onInventoryChanged={handleWizardInventoryChanged}
+      onCompleted={async () => {
+        setShowWizardManual(false);
+        await refreshAll();
+      }}
+      onCancel={() => setShowWizardManual(false)}
+    />
+  ) : (
     <div className="min-h-screen flex flex-col pg-app-shell">
       <Topbar
+        modeControl={modeControl}
         onLogout={onLogout}
         dirty={dirty}
         hasLive={hasLive}
@@ -531,6 +570,21 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         onJumpQuickAdd={jumpToRuleWithDomain}
         onGoPublish={() => navigateTab("publish")}
         onGoSettings={() => navigateTab("settings")}
+        onOpenGuide={() => {
+          setGuideInitialTab("topology");
+          setGuideOpen(true);
+        }}
+      />
+
+      <NetworkingGuideModal
+        open={guideOpen}
+        onClose={() => setGuideOpen(false)}
+        deploymentMode={status?.features?.deployment_mode}
+        embeddedGateway={status?.embedded_gateway ?? status?.features?.embedded_gateway}
+        subBaseUrl={status?.features?.sub_base_url}
+        dnsProvider={status?.features?.dns_provider}
+        aghConfigured={status?.features?.agh_configured}
+        initialTab={guideInitialTab}
       />
 
       <div className="flex flex-1 min-h-0">
@@ -673,6 +727,7 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                 <div key={tab} className="pg-page-enter">
                 {tab === "overview" && (
                   <Overview
+                    modeControl={modeControl}
                     features={status?.features}
                     onGoConnections={() => navigateTab("connections")}
                     onGoScenes={() => navigateTab("scenes")}
@@ -692,7 +747,12 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                     onGoOverview={() => navigateTab("overview")}
                   />
                 )}
-                {tab === "connections" && <Connections onAddRule={jumpToRuleWithDomain} />}
+                {tab === "connections" && <Connections key={route.q} initialSearch={route.q} onAddRule={jumpToRuleWithDomain} />}
+                {tab === "devices" && (onLogout ? (
+                  <DevicesCenter onConnections={(ip) => navigate({ tab: "connections", q: ip })} />
+                ) : (
+                  <div className="pp-card p-5 text-sm">请先配置管理员令牌并登录，再使用设备中心。</div>
+                ))}
                 {tab === "dns" && (
                   <DnsManager
                     onAddRule={jumpToRuleWithDomain}
@@ -762,9 +822,14 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
                 )}
                 {tab === "settings" && (
                   <SystemSettings
+                    admin={Boolean(onLogout)}
                     onSettingsChanged={refreshAll}
                     onOpenWizard={() => setShowWizardManual(true)}
                     onGoPublish={() => navigateTab("publish")}
+                    onOpenGuide={(targetTab) => {
+                      setGuideInitialTab(targetTab || "topology");
+                      setGuideOpen(true);
+                    }}
                     policyDevices={policyData?.policy?.devices}
                   />
                 )}
@@ -799,14 +864,15 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
 
       {/* Mobile Bottom Navigation */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-8 h-14 pg-glass-bar"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 grid grid-cols-9 h-14 pg-glass-bar"
         style={{ borderTop: "1px solid var(--border)" }}
       >
         {mobileNavIndex >= 0 && (
           <div
             aria-hidden="true"
-            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] w-[12.5%] pointer-events-none"
+            className="pg-mobile-nav-indicator absolute top-0 left-0 h-[2px] pointer-events-none"
             style={{
+              width: `${100 / NAV_ITEMS.length}%`,
               transform: `translateX(${mobileNavIndex * 100}%)`,
             }}
           >
@@ -841,8 +907,6 @@ function Panel({ onLogout }: { onLogout?: () => void }) {
         })}
       </nav>
     </div>
-    )}
-    </ToastProvider>
   );
 }
 

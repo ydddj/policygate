@@ -1,9 +1,11 @@
 import React, { useState } from "react";
-import { Compass, Moon, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
+import { Compass, HelpCircle, Moon, Search, Settings, Sun, ArrowRight, Plus } from "lucide-react";
 import { api } from "../api/client";
 import type { DomainTestResponse } from "../types";
+import { ModeSwitch, type ModeControl } from "./ModeSwitch";
 
 interface TopbarProps {
+  modeControl: ModeControl;
   dirty: boolean;
   hasLive: boolean;
   liveShortSha?: string;
@@ -14,9 +16,11 @@ interface TopbarProps {
   onGoPublish: () => void;
   onLogout?: () => void;
   onGoSettings?: () => void;
+  onOpenGuide?: () => void;
 }
 
 export function Topbar({
+  modeControl,
   dirty,
   hasLive,
   liveShortSha,
@@ -27,6 +31,7 @@ export function Topbar({
   onGoPublish,
   onLogout,
   onGoSettings,
+  onOpenGuide,
 }: TopbarProps) {
   const [query, setQuery] = useState("");
   const [testing, setTesting] = useState(false);
@@ -64,7 +69,7 @@ export function Topbar({
 
       {/* Desktop-only quick domain tester (hidden on mobile and hidden when already on RulesWorkbench) */}
       {!hideQuickSearch && (
-        <div className="hidden md:flex relative flex-1 max-w-md mx-auto">
+        <div className="hidden md:flex min-w-0 relative flex-1 max-w-md mx-auto">
           <form onSubmit={handleTest} className="flex items-center w-full">
             <Search
               size={14}
@@ -146,11 +151,12 @@ export function Topbar({
         </div>
       )}
 
-      {/* Status pill & theme toggle */}
-      <div className="flex items-center gap-2 shrink-0 ml-auto md:ml-0">
+      {/* Status pill & utility buttons */}
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-auto md:ml-0">
+        <ModeSwitch control={modeControl} className="hidden lg:inline-flex" />
         <button
           onClick={onGoPublish}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs cursor-pointer transition"
+          className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-full text-xs cursor-pointer transition"
           style={{
             background: "var(--surface-2)",
             border: "1px solid var(--border)",
@@ -165,10 +171,22 @@ export function Topbar({
           <span className="hidden sm:inline">
             {!hasLive ? "尚未发布" : dirty ? "草稿有未发布改动" : `线上一致 ${liveShortSha ? `(${liveShortSha})` : ""}`}
           </span>
-          <span className="sm:hidden">{!hasLive ? "未发布" : dirty ? "草稿未发布" : "线上一致"}</span>
+          <span className="sm:hidden">{!hasLive ? "未发布" : dirty ? "未发布" : "线上一致"}</span>
         </button>
 
-        {onLogout && <button className="pp-btn text-xs" onClick={onLogout}>退出登录</button>}
+        {onLogout && <button className="pp-btn !px-2 sm:!px-3 text-xs" onClick={onLogout}>退出</button>}
+        {onOpenGuide && (
+          <button
+            type="button"
+            className="pp-btn !p-1.5"
+            onClick={onOpenGuide}
+            title="组网与排障手册"
+            aria-label="组网与排障手册"
+            data-testid="topbar-guide-btn"
+          >
+            <HelpCircle size={15} />
+          </button>
+        )}
         {onGoSettings && (
           <button
             className="pp-btn !p-1.5"

@@ -14,6 +14,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/compiler"
+	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/gwdriver"
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
@@ -47,6 +48,7 @@ type Service struct {
 	target, driver string
 }
 type batch struct {
+	tailscale                        remoteaccess.Tailscale
 	plan                             *remoteaccess.Plan
 	private                          api.M
 	raw, fp                          string
@@ -62,8 +64,8 @@ func (s *Service) compile() *batch {
 	return s.compilePolicy(s.Policy())
 }
 func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
-	nodes, err := nodeparser.Snapshot(s.State)
-	c := compiler.ForPublish(p, nodes)
+	inventory, err := nodeparser.SnapshotWithSources(s.State)
+	c := compiler.ForPublishInventory(p, inventory)
 	if err != nil {
 		c.Errors = append(c.Errors, "节点读取失败")
 		c.OK = false
@@ -74,7 +76,7 @@ func (s *Service) compilePolicy(p api.M, raw string, e error) *batch {
 	}
 	snapshot := s.Kernel.Resolve(false, false)
 	return &batch{
-		nodes:  nodes,
+		nodes:  inventory.Nodes,
 		raw:    raw,
 		policy: p,
 		result: c,
@@ -95,6 +97,16 @@ func (s *Service) render(j *batch) error {
 	if e = store.ReadJSON(s.SecretsDir, "home-wg.json", &j.wg); e != nil {
 		return e
 	}
+	j.tailscale, e = remoteaccess.LoadTailscale(s.SecretsDir)
+	if e != nil {
+		return e
+	}
+	if j.tailscale.Enabled && api.Obj(j.compat["features"])["tailscale_endpoint"] == true {
+		j.compat["tailscale_fingerprint"] = j.tailscale.Fingerprint()
+		if j.plan != nil {
+			j.plan.Tailscale = j.tailscale
+		}
+	}
 	j.fp = nodeparser.Fingerprint(j.nodes)
 	jobs := []api.M{}
 	seen := map[string]bool{}
@@ -111,6 +123,9 @@ func (s *Service) render(j *batch) error {
 		if t == "singbox" {
 			job["overlay"] = singboxOverlay
 			job["compat"] = j.compat
+			if j.tailscale.Enabled {
+				job["tailscale"] = j.tailscale.Public()
+			}
 		}
 		if d != "" {
 			job["device"] = d
@@ -154,6 +169,11 @@ func (s *Service) render(j *batch) error {
 	}
 	j.rendered = out.Results
 	j.meta = out.Meta
+	// The legacy reload command pulls the public subscription. Never add
+	// enrollment material to that subscription, even with a tagged binary.
+	if j.tailscale.Enabled && j.tailscale.AuthKey != "" && j.compat["driver"] == "legacy_ssh" && j.compat["tailscale_fingerprint"] != nil {
+		j.meta["degradations"] = append(api.Arr(j.meta["degradations"]), api.M{"capability_id": "tailscale_endpoint", "action": "omit_safely", "target": "endpoints[].auth_key", "message": "SSH 网关通过订阅拉取配置，无法注入 Auth Key。请使用原生网关或预先在网关完成登录。"})
+	}
 	return nil
 }
 
@@ -219,6 +239,11 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	}
 	if s.PrivateIsolation() && s.Remote == nil {
 		return fail(1, "RA_PUBLISH_UNCERTAIN_LOCKED")
+	}
+	// Explicit preview and publish must verify the active target before
+	// freezing the render job, even without a prior UI probe.
+	if s.Drivers != nil && s.Controller != nil && (s.driver == "native_agent" || s.driver == "legacy_ssh") {
+		s.Kernel.Resolve(false, true)
 	}
 	j := compile()
 	res["target_kernel"] = j.kernel
@@ -298,7 +323,15 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 			target = p[2]
 			ip = api.S(api.Obj(api.Obj(j.wg["devices"])[p[1]]), "ip")
 		}
-		status := s.validate(ctx, target, j.rendered[k], ip, j.compat, j.plan != nil || b["check_router"] != false)
+		raw := j.rendered[k]
+		if target == "singbox" {
+			effective, err := devices.Overlay(s.State, []byte(raw))
+			if err != nil {
+				return fail(3, "临时加速出口不可用，请先恢复对应设备或检查加速记录")
+			}
+			raw = string(effective)
+		}
+		status := s.validate(ctx, target, raw, ip, j.compat, j.plan != nil || b["check_router"] != false)
 		if status == "static-only" {
 			name := map[string]string{"singbox": "sing-box", "clash": "mihomo"}[target]
 			if !slices.Contains(missing, name) {
@@ -327,7 +360,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	step(4, "running", "正在计算差异")
 	manifest := s.Manifest()
 	delta := diff(s.State, j.raw, j.result.Rules, manifest, j.rendered, j.fp)
-	if j.plan != nil && j.plan.Changed(manifest) {
+	if j.compat["tailscale_fingerprint"] != api.Obj(manifest["singbox_compat"])["tailscale_fingerprint"] || j.plan != nil && j.plan.Changed(manifest) {
 		delta["has_changes"] = true
 		delta["remote_access_changed"] = true
 	}
@@ -356,7 +389,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 		return fail(5, "请求已取消")
 	}
 	message := api.Or(api.S(b, "message"), "Update routing policy")
-	if j.plan != nil {
+	if j.plan != nil || j.tailscale.AuthKey != "" {
 		message = s.Config.CollectSecrets()(message)
 	}
 	var m api.M
@@ -385,7 +418,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	res["applied"] = true
 	maps.Copy(res, api.Copy(m, "commit_sha", "short_sha", "published_at"))
 	if j.plan == nil && s.Controller != nil && api.Default(b["reload_gateway"], b["reload_momo"]) != false {
-		sync := s.reload(ctx, m)
+		sync := s.reload(ctx, m, j.tailscale)
 		maps.Copy(res, sync)
 		res["momo_reloaded"] = sync["gateway_synced"]
 		res["gateway_reloaded"] = sync["gateway_synced"]
@@ -394,7 +427,7 @@ func (s *Service) runWith(ctx context.Context, b api.M, apply, active bool, send
 	return res
 }
 
-func (s *Service) reload(ctx context.Context, m api.M) api.M {
+func (s *Service) reload(ctx context.Context, m api.M, ts remoteaccess.Tailscale) api.M {
 	sha := api.S(m, "commit_sha")
 	s.Live.RLock()
 	var data []byte
@@ -403,8 +436,15 @@ func (s *Service) reload(ctx context.Context, m api.M) api.M {
 	}
 	s.Live.RUnlock()
 
+	data, err := devices.Overlay(s.State, data)
+	if err == nil {
+		data, err = remoteaccess.RecheckGateway(data, s.Kernel)
+	}
+	if err == nil {
+		data, err = remoteaccess.GatewayConfig(data, ts, api.Obj(m["singbox_compat"]))
+	}
 	valid := func() bool { return s.Drivers == nil || s.generation == s.Settings.Generation() }
-	ok := data != nil && s.Controller != nil && valid() && s.Controller.Apply(ctx, sha, data) == nil
+	ok := err == nil && data != nil && s.Controller != nil && valid() && s.Controller.Apply(ctx, sha, data) == nil
 	sync := api.M{"driver": api.Or(s.driver, s.Runtime().GatewayDriver), "endpoint": s.target, "sha": sha, "ok": ok, "applied_at": nil, "error": nil}
 	if ok {
 		sync["applied_at"] = api.Now()

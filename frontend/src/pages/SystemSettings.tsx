@@ -22,7 +22,11 @@ import {
 import { api } from "../api/client";
 import { GatewayKernelCapabilitiesCard } from "../components/GatewayKernelCapabilitiesCard";
 import { GatewayOverlayPanel, type GatewayOverlayFieldsPatch } from "../components/GatewayOverlayPanel";
+import type { GuideTabId } from "../components/NetworkingGuideModal";
 import { NativeGatewayStatusCard, type NativeProbeSnapshot } from "../components/NativeGatewayStatusCard";
+import { NotificationsCard } from "../components/NotificationsCard";
+import { TailscaleCard } from "../components/TailscaleCard";
+import { BackupRestoreCard } from "../components/BackupRestoreCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { useToast } from "../components/ToastProvider";
 import type {
@@ -71,9 +75,11 @@ import {
 } from "../utils/settingsMeta";
 
 interface SystemSettingsProps {
+  admin: boolean;
   onSettingsChanged: () => void | Promise<void>;
   onOpenWizard: () => void;
   onGoPublish?: () => void;
+  onOpenGuide?: (tab?: GuideTabId) => void;
   policyDevices?: Record<string, DeviceConfig>;
 }
 
@@ -91,14 +97,17 @@ function SourceBadge({ source }: { source?: SettingSource }) {
 }
 
 export function SystemSettings({
+  admin,
   onSettingsChanged,
   onOpenWizard,
   onGoPublish,
+  onOpenGuide,
   policyDevices,
 }: SystemSettingsProps) {
   const { flash } = useToast();
   const [loading, setLoading] = useState(true);
   const [sources, setSources] = useState<Record<string, SettingSource>>({});
+  const [embeddedGateway, setEmbeddedGateway] = useState<boolean | null>(null);
   const [raRefreshSignal, setRaRefreshSignal] = useState(0);
 
   // Section 1: Basic & Mode
@@ -194,6 +203,8 @@ export function SystemSettings({
   // Section 6: Diagnostics Parameters
   const [delayTestUrl, setDelayTestUrl] = useState("");
   const [savedDelayTestUrl, setSavedDelayTestUrl] = useState("");
+  const [directDelayUrl, setDirectDelayUrl] = useState("");
+  const [savedDirectDelayUrl, setSavedDirectDelayUrl] = useState("");
   const [diagDomestic, setDiagDomestic] = useState("www.baidu.com");
   const [diagOverseas, setDiagOverseas] = useState("www.google.com");
   const [diagDnsServer, setDiagDnsServer] = useState("");
@@ -237,6 +248,8 @@ export function SystemSettings({
     setConnAgents(data.conn_agents || []);
     setDelayTestUrl(data.delay_test_url);
     setSavedDelayTestUrl(data.delay_test_url);
+    setDirectDelayUrl(data.direct_delay_test_url || "");
+    setSavedDirectDelayUrl(data.direct_delay_test_url || "");
     setDiagDomestic(data.diag_domestic_domain || "www.baidu.com");
     setDiagOverseas(data.diag_overseas_domain || "www.google.com");
     setDiagDnsServer(data.diag_dns_server || "");
@@ -251,6 +264,9 @@ export function SystemSettings({
     setTargetSingboxVersion(data.target_singbox_version || "auto");
     setKernelFeatureToggles(data.kernel_feature_toggles || {});
     setSources(data.sources || {});
+    setEmbeddedGateway(
+      typeof data.embedded_gateway === "boolean" ? data.embedded_gateway : null
+    );
   };
 
   const fetchKernelCapabilities = useCallback(async (refresh = false) => {
@@ -285,8 +301,8 @@ export function SystemSettings({
     setAghDirty(false);
   };
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const loadAll = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [settings, overlay, ssh, dnsCfg, unifiCfg] = await Promise.all([
         api.getRuntimeSettings(),
@@ -869,10 +885,15 @@ export function SystemSettings({
   };
 
   const handleSaveDiag = async () => {
+    if (directDelayUrl.trim() && !directDelayUrl.trim().startsWith("https://")) {
+      flash("error", "直连测速地址必须使用 HTTPS");
+      return;
+    }
     setSavingDiag(true);
     try {
       const updated = await api.updateRuntimeSettings({
         ...(delayTestUrl !== savedDelayTestUrl ? { delay_test_url: delayTestUrl } : {}),
+        ...(directDelayUrl !== savedDirectDelayUrl ? { direct_delay_test_url: directDelayUrl.trim() } : {}),
         diag_domestic_domain: diagDomestic.trim(),
         diag_overseas_domain: diagOverseas.trim(),
         diag_dns_server: diagDnsServer.trim(),
@@ -1010,7 +1031,34 @@ export function SystemSettings({
           <div className="flex items-center gap-2 flex-wrap">
             <Server size={16} style={{ color: "var(--accent)" }} />
             <h3 className="text-sm font-semibold m-0">2. 代理网关与模板</h3>
+            {embeddedGateway !== null && (
+              <span
+                data-testid="deployment-arch-pill"
+                className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+                style={{
+                  background: embeddedGateway ? "var(--chip)" : "var(--accent-soft)",
+                  color: embeddedGateway ? "var(--text-secondary)" : "var(--accent)",
+                  border: `1px solid ${
+                    embeddedGateway
+                      ? "var(--border)"
+                      : "color-mix(in srgb, var(--accent) 32%, transparent)"
+                  }`,
+                }}
+              >
+                {embeddedGateway ? "AIO" : "分离部署"}
+              </span>
+            )}
             <SourceBadge source={sources.gateway_driver} />
+            {onOpenGuide && (
+              <button
+                type="button"
+                className="text-[11px] underline bg-transparent border-0 p-0 cursor-pointer"
+                style={{ color: "var(--text-muted)" }}
+                onClick={() => onOpenGuide("rescue")}
+              >
+                查看组网与升级手册
+              </button>
+            )}
             {deploymentMode === "client_only" && (
               <span className="pp-chip text-[11px]" style={{ background: "var(--warning-soft)", color: "var(--warning-ink)" }}>
                 当前为纯客户端模式（网关暂未激活）
@@ -1581,6 +1629,7 @@ export function SystemSettings({
       )}
 
       {/* ==================== Top-Level Card: Managed Remote Access ==================== */}
+      {admin && <TailscaleCard key={`tailscale-${raRefreshSignal}`} kernel={kernelCaps} onSaved={onSettingsChanged} onGoPublish={onGoPublish} />}
       <RemoteAccessCard
         sectionTitle={`${gatewayDriver === "legacy_ssh" ? "4." : "3."} 远程接入（回家入站）`}
         kernelCaps={kernelCaps}
@@ -1737,7 +1786,11 @@ export function SystemSettings({
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ background: "var(--good)" }} />
                     <span>内置 DNS 服务运行中</span>
                     <span className="mono text-[11px] opacity-90">
-                      监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream} · 重写规则 {builtinSummary.rewritesCount} 条
+                      监听 {builtinSummary.listen} · 上游 sing-box {builtinSummary.upstream}
+                      {builtinSummary.fallbackUpstreams.length > 0
+                        ? ` · 备用 ${builtinSummary.fallbackUpstreams.join(", ")}`
+                        : ""}
+                      {" · "}重写规则 {builtinSummary.rewritesCount} 条
                     </span>
                   </div>
                   <span className="text-[11px] opacity-85">无需填写 AdGuard Home 地址</span>
@@ -2119,7 +2172,26 @@ export function SystemSettings({
             ))}
           </div>
           <p id="delay-test-hint" className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-            保存后，面板测速、链路诊断和新生成的策略组立即使用此默认地址。留空恢复 Cloudflare，已发布配置需重新发布。
+            保存后，代理节点测速、链路诊断和新生成的策略组立即使用此默认地址。留空恢复 Cloudflare，已发布配置需重新发布。
+          </p>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="direct-delay-url" className="text-xs font-medium">直连测速 URL</label>
+            <SourceBadge source={sources.direct_delay_test_url} />
+          </div>
+          <input
+            id="direct-delay-url"
+            type="url"
+            spellCheck={false}
+            className="pp-input w-full mono"
+            value={directDelayUrl}
+            onChange={(e) => setDirectDelayUrl(e.target.value)}
+            aria-describedby="direct-delay-hint"
+          />
+          <p id="direct-delay-hint" className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            直连出站和当前选中直连的策略组使用此 HTTPS 地址。留空恢复默认国内探针。
           </p>
         </div>
 
@@ -2200,6 +2272,12 @@ export function SystemSettings({
           </div>
         </div>
       </section>
+
+      <NotificationsCard key={`alerts-${raRefreshSignal}`} />
+      {admin && <BackupRestoreCard onGoPublish={onGoPublish} onRestored={async () => {
+        setRaRefreshSignal(n => n + 1);
+        await Promise.all([loadAll(true), onSettingsChanged()]);
+      }} />}
     </div>
   );
 }

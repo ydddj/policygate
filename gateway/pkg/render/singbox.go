@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-func (j *job) resolveSingbox() {
+func (j *job) resolveSingbox() map[string]string {
 	var active []obj
 	for _, n := range j.nodes {
 		if n.truth("_tls_pin_sha256") && !n.sub("tls").yes("insecure") {
@@ -21,7 +21,20 @@ func (j *job) resolveSingbox() {
 		active = append(active, n)
 	}
 	j.nodes = active
-	j.resolve()
+	problems := j.resolve()
+	for _, n := range j.nodes {
+		if n.trim("detour") != "" {
+			// The upstream outbound owns the socket and DNS lookup. Remove
+			// direct dial options before adapting legacy resolver settings.
+			n.del("domain_resolver", "default_domain_resolver", "domain_strategy",
+				"bind_interface", "inet4_bind_address", "inet6_bind_address",
+				"bind_address_no_port", "routing_mark", "reuse_addr", "netns",
+				"connect_timeout", "tcp_fast_open", "tcp_multi_path",
+				"disable_tcp_keep_alive", "tcp_keep_alive", "tcp_keep_alive_interval",
+				"udp_fragment", "network_strategy", "network_type", "fallback_network_type", "fallback_delay")
+		}
+	}
+	return problems
 }
 
 func (j job) outbounds() []obj {
@@ -29,9 +42,13 @@ func (j job) outbounds() []obj {
 	regions, groups, _ := j.groups()
 	var out []obj
 	aux := []string{direct}
+	global := []string{auto}
 	for _, g := range append(groups, regions...) {
 		if g.kind == "service" && g.id == primary {
 			aux = []string{primary, direct}
+			if len(g.children) > 0 && g.children[0] != direct {
+				global = []string{primary, auto}
+			}
 		}
 		b := newObj("type", "selector", "tag", g.id, "outbounds", g.children)
 		if g.raw.s("type") == "urltest" {
@@ -51,6 +68,9 @@ func (j job) outbounds() []obj {
 	all := tags(j.nodes)
 	if len(all) == 0 {
 		all = []string{"COMPATIBLE"}
+		global = all
+	} else {
+		global = unique(append(global, all...)...)
 	}
 	var tolerance any = 100
 	if a.truth("tolerance") {
@@ -59,7 +79,7 @@ func (j job) outbounds() []obj {
 	out = append(out, newObj("type", "selector", "tag", manual, "outbounds", all),
 		newObj("type", "urltest", "tag", auto, "outbounds", all, "url", j.delay(a), "interval", a.or("interval", "10m"), "tolerance", tolerance),
 		newObj("type", "urltest", "tag", helper, "outbounds", aux, "url", j.delay(nil), "interval", "5m", "tolerance", 50),
-		newObj("type", "selector", "tag", "GLOBAL", "outbounds", all),
+		newObj("type", "selector", "tag", "GLOBAL", "outbounds", global),
 		newObj("type", "direct", "tag", direct))
 	if len(j.nodes) == 0 {
 		out = append(out, newObj("type", "direct", "tag", "COMPATIBLE"))
@@ -86,7 +106,9 @@ func (j job) definitions() []obj {
 		out = append(out, r)
 	}
 	for _, r := range j.cfg.objects("rules") {
-		add(j.ruleSet(r))
+		if r.s("type") != "advanced" {
+			add(j.ruleSet(r))
+		}
 	}
 	for _, section := range []string{"route", "dns"} {
 		for _, r := range j.cfg.sub(section).objects("rule_set") {
@@ -113,7 +135,35 @@ func checkReferences(rules []obj, defined set) {
 	}
 }
 
-func (j job) singbox(version any, ra obj) obj {
+// The standard overlay restricts sniff to HTTP, TLS and QUIC. Extend an
+// explicit allowlist only when a policy actually requests another protocol.
+func (j job) ensureSniff(rules []obj) []obj {
+	var protocols []string
+	if j.cfg.sub("settings").yes("bittorrent_direct") {
+		protocols = append(protocols, "bittorrent")
+	}
+	if j.cfg.sub("settings").yes("block_quic") {
+		protocols = append(protocols, "quic")
+	}
+	for _, r := range j.cfg.objects("rules") {
+		protocols = append(protocols, r.list("protocol")...)
+	}
+	if len(protocols) == 0 {
+		return rules
+	}
+	for _, r := range rules {
+		if r.s("action") != "sniff" {
+			continue
+		}
+		if list := r.oneOrMany("sniffer"); len(list) > 0 {
+			r.set("sniffer", unique(append(list, protocols...)...))
+		}
+		return rules
+	}
+	return append(rules, newObj("action", "sniff"))
+}
+
+func (j job) singbox(version any, ra, ts obj) obj {
 	c := compatibility(version)
 	outbound := j.outbounds()
 	valid := names(tags(outbound)...)
@@ -142,21 +192,52 @@ func (j job) singbox(version any, ra obj) obj {
 			j.degrade("dns_evaluate", "fallback", "dns.rules", c.prefix()+" 低于 1.14.0，不支持 DNS 响应评估防污染（evaluate / match_response），已自动回退为标准 rule_set 静态 DNS 规则，原配置保留")
 		}
 	}
-	var rules []obj
+	// Mode overrides must see traffic before policy decisions, but never
+	// bypass protocol detection, DNS interception or local destinations.
+	var rules, policy []obj
 	for _, r := range append(j.overlay.objects("route_prepend_rules"), route.objects("rules")...) {
-		if !r.truth("outbound") || valid[r.s("outbound")] {
+		if r.truth("outbound") && !valid[r.s("outbound")] {
+			continue
+		}
+		if action := r.s("action"); action == "sniff" || action == "hijack-dns" || r.yes("ip_is_private") && r.s("outbound") == direct {
 			rules = append(rules, r)
+		} else {
+			policy = append(policy, r)
 		}
 	}
-	rules = append(rules, newObj("ip_is_private", true, "outbound", direct), newObj("clash_mode", "direct", "outbound", direct), newObj("clash_mode", "global", "outbound", "GLOBAL"))
+	rules = j.ensureSniff(rules)
+	rules = append(rules,
+		newObj("ip_is_private", true, "outbound", direct),
+		newObj("clash_mode", "direct", "outbound", direct),
+		newObj("clash_mode", "global", "outbound", "GLOBAL"),
+	)
+	if j.cfg.sub("settings").yes("bittorrent_direct") {
+		rules = append(rules, newObj("protocol", "bittorrent", "outbound", direct))
+	}
+	if j.cfg.sub("settings").yes("block_quic") {
+		rules = append(rules, newObj("protocol", "quic", "action", "reject"))
+	}
+	rules = append(rules, policy...)
 	clients, neighbor := j.clientRoutes(c, valid)
 	rules = append(rules, clients...)
 	for _, r := range j.cfg.objects("rules") {
 		out := r.s("outbound")
+		match := newObj()
+		if r.s("type") != "advanced" {
+			match.set("rule_set", ruleTag(r))
+		}
+		for _, key := range []string{"ip_cidr", "port", "port_range", "protocol", "network"} {
+			if r.has(key) {
+				match.set(key, r.get(key))
+			}
+		}
+		if len(match.keys) == 0 {
+			fail("路由缺少有效匹配条件")
+		}
 		if out == "REJECT" {
-			rules = append(rules, newObj("rule_set", ruleTag(r), "action", "reject"))
+			rules = append(rules, match.set("action", "reject"))
 		} else if valid[out] {
-			rules = append(rules, newObj("rule_set", ruleTag(r), "outbound", out))
+			rules = append(rules, match.set("outbound", out))
 		}
 	}
 	defined := names(tags(sets)...)
@@ -189,11 +270,27 @@ func (j job) singbox(version any, ra obj) obj {
 	}
 	inbound := j.applyOverlay(c, r, neighbor)
 	exp := newObj("cache_file", newObj("enabled", true)).merge(j.overlay.sub("experimental"))
+	exp.ensure("clash_api").set("default_mode", "rule")
 	doc := newObj("log", log, "dns", d, "inbounds", inbound, "outbounds", outbound, "route", r, "experimental", exp)
 	stripLegacy(doc, ra)
 	j.adapt(doc, c)
 	if ra.yes("enabled") {
 		j.remoteServer(doc, ra, c)
+	}
+	if ts.yes("enabled") {
+		if !c.tailscale {
+			j.degrade("tailscale_endpoint", "omit_safely", "endpoints", "目标网关需 sing-box 1.12+ 和 with_tailscale 标签，已跳过 Tailscale 并保留配置")
+		} else {
+			// The endpoint uses the dialer's inherited route.default_mark.
+			ep := newObj("type", "tailscale", "tag", "ra-tailscale", "udp_timeout", "5m")
+			for _, key := range []string{"hostname", "state_directory", "advertise_routes", "advertise_exit_node", "accept_routes", "ephemeral"} {
+				ep.optional(key, ts, key)
+			}
+			if ts.trim("control_url") != "" {
+				ep.set("control_url", ts.s("control_url"))
+			}
+			doc.set("endpoints", []obj{ep})
+		}
 	}
 	return doc
 }

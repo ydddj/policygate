@@ -17,8 +17,10 @@ import (
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
 	"policygate/gateway/internal/panel/compiler"
+	"policygate/gateway/internal/panel/devices"
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
+	"policygate/gateway/internal/panel/remoteaccess"
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
 )
@@ -139,29 +141,27 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 			return api.Fail(409, "线上版本已变更或网关不可用")
 		}
 		if s.PrivateIsolation() {
-			if s.Remote == nil {
-				return api.Fail(409, "RA_PUBLISH_UNCERTAIN_LOCKED")
-			}
-			s.Live.RLock()
-			live, err := store.ReadFile(s.DataDir, "live/policy.yaml")
-			s.Live.RUnlock()
-			var policy api.M
-			if err != nil || yaml.Unmarshal(live, &policy) != nil {
-				return api.Fail(409, "RA_PUBLISH_UNCERTAIN_LOCKED")
-			}
-			return s.Remote.Reapply(r.Context(), m, policy)
+			return s.reapplyPrivate(r.Context(), m)
 		}
 		s.Live.RLock()
 		data := subdelivery.Verified(s.State, m, "singbox")
 		s.Live.RUnlock()
-		if data == nil || s.Validator != nil && s.Validator.Validate(r.Context(), data) != nil || s.Drivers != nil && s.generation != s.Settings.Generation() {
+		data, err := devices.Overlay(s.State, data)
+		if err == nil {
+			data, err = remoteaccess.RecheckGateway(data, s.Kernel)
+		}
+		if err != nil || data == nil || s.Validator != nil && s.Validator.Validate(r.Context(), data) != nil || s.Drivers != nil && s.generation != s.Settings.Generation() {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}
-		return api.Obj(s.reload(r.Context(), m)["gateway_sync"]), nil
+		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
+		return api.Obj(s.reload(r.Context(), m, ts)["gateway_sync"]), nil
 	}
 
 	var j *batch
 	if strings.HasSuffix(r.Pattern, "/diff") {
+		if s.driver == "native_agent" && s.Controller != nil {
+			s.Kernel.RefreshExpired()
+		}
 		j = s.compile()
 		s.Live.RLock()
 		canRender := s.Manifest()["singbox_compat"] != nil && !s.PrivateIsolation()
@@ -212,6 +212,8 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		"gateway_kernel":         kernel,
 		"deployment_mode":        rt.DeploymentMode,
 		"gateway_driver":         rt.GatewayDriver,
+		"dns_provider":           rt.DNSProvider,
+		"embedded_gateway":       s.Config.Embedded,
 		"iptv_enabled":           s.Config.IPTVSourceURL != "" && s.Config.IPTVMSD != "",
 		"unifi_configured":       exists(s.Config.UnifiEnvPath),
 		"conn_agents_configured": len(rt.ConnAgents) > 0,
@@ -248,6 +250,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	if s.Drivers != nil {
 		maps.Copy(api.Obj(res["gateway"]), s.Drivers.Current().Metadata())
 	}
+	res["embedded_gateway"] = s.Config.Embedded
 	res["gateway_kernel"] = kernel
 	res["settings_generation"] = s.Settings.Generation()
 	res["features"] = features
@@ -255,4 +258,11 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	res["has_live"] = m != nil
 	res["live"] = m
 	return res, nil
+}
+
+func (s *Service) BeginRestore() (func(), bool) {
+	if !s.busy.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	return func() { s.busy.Store(false) }, true
 }

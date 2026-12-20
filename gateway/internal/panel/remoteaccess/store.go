@@ -23,6 +23,7 @@ import (
 
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/gwdriver"
+	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/store"
 )
 
@@ -38,7 +39,9 @@ var refRE = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 type Service struct {
 	*api.State
+	Kernel                        *kernelcaps.Resolver
 	Drivers                       *gwdriver.Manager
+	CertAlert                     func(fq string, failed bool)
 	Install                       func(M, M, M) (M, error)
 	SaveSync                      func(M) error
 	Nodes                         func(*api.State) ([]api.M, error)

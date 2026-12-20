@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
@@ -27,8 +28,9 @@ const exclude = "(剩余|流量|到期|过期|官网|群组|频道|通知|重置
 type Publish func(context.Context, string) api.M
 type service struct {
 	*api.State
-	publish  Publish
-	inflight sync.Map // subscription ID -> completion channel
+	publish       Publish
+	NotifyFailure func(id string, publish bool)
+	inflight      sync.Map // subscription ID -> completion channel
 }
 
 func userinfo(header string) api.M {
@@ -81,6 +83,7 @@ func parse(body string, sub api.M) ([]api.M, api.M, error) {
 					continue
 				}
 				if nodeparser.Compat(o)["singbox"] == true && api.S(o, "server") != "" && api.Int(o["server_port"]) > 0 {
+					nodeparser.NormalizeSubscriptionDetour(o)
 					a = append(a, o)
 				} else {
 					skipped++
@@ -254,9 +257,42 @@ func (s *service) sync(ctx context.Context, sub api.M) api.M {
 		result["auto_published"] = res["applied"] == true
 		if res["passed"] != true {
 			result["auto_publish_error"] = "发布校验失败"
+			if details := api.Strings(res["errors"]); len(details) > 0 && details[0] != "" {
+				result["auto_publish_error"] = details[0]
+			}
 		}
 	}
+	if s.NotifyFailure != nil && ctx.Err() == nil && (result["ok"] != true || result["auto_publish_error"] != nil) {
+		s.NotifyFailure(id, result["auto_publish_error"] != nil)
+	}
 	return result
+}
+
+// RefreshDue uses the same sync path as a manual refresh, including validation
+// and failure notifications. Zero hours means manual only.
+func (s *service) RefreshDue(ctx context.Context) {
+	if s.AdminLocked() {
+		return
+	}
+	s.Subs.RLock()
+	subs, metas, err := s.load()
+	s.Subs.RUnlock()
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
+		if ctx.Err() != nil {
+			return
+		}
+		id, hours := api.S(sub, "id"), api.Int(sub["refresh_interval_hours"])
+		if sub["enabled"] == false || hours <= 0 || hours > 720 {
+			continue
+		}
+		last, _ := time.Parse(time.RFC3339, api.Or(api.S(api.Obj(metas[id]), "last_sync_at"), api.S(sub, "created_at")))
+		if _, busy := s.inflight.Load(id); !busy && time.Since(last) >= time.Duration(hours)*time.Hour {
+			s.sync(ctx, sub)
+		}
+	}
 }
 
 func (s *service) fetchAndSave(ctx context.Context, sub api.M) api.M {
@@ -322,7 +358,7 @@ func (s *service) fetchAndSave(ctx context.Context, sub api.M) api.M {
 	return result
 }
 
-func Register(m *http.ServeMux, state *api.State, fn Publish) {
+func Register(m *http.ServeMux, state *api.State, fn Publish) *service {
 	s := &service{State: state, publish: fn}
 	for _, route := range []string{
 		"GET /api/subscriptions",
@@ -335,6 +371,7 @@ func Register(m *http.ServeMux, state *api.State, fn Publish) {
 	} {
 		api.Bind(m, route, s.handle)
 	}
+	return s
 }
 
 type syncPlan struct {
@@ -350,10 +387,28 @@ func (s *service) handle(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	if strings.HasSuffix(r.Pattern, "/nodes") {
 		p, _, _ := s.Policy()
+		// Get both names from one merged snapshot, even during feed refresh.
+		original := map[string]string{}
+		if api.Obj(res["subscription"])["enabled"] != false {
+			for _, rec := range nodeparser.Records(s.State) {
+				if rec["subscription_id"] == r.PathValue("id") {
+					o := api.Obj(rec["outbound"])
+					plan.nodes = append(plan.nodes, o)
+					original[api.S(o, "tag")] = api.S(rec, "source_tag")
+				}
+			}
+		}
 		_, by := nodeparser.Regions(p, plan.nodes)
 		nodes := make([]api.M, 0, len(plan.nodes))
 		for _, o := range plan.nodes {
-			nodes = append(nodes, api.Copy(nodeparser.Mask(o, by[api.S(o, "tag")]), "tag", "type", "proto_label", "server", "server_port", "transport_type", "has_obfs", "client_compat", "matched_regions"))
+			row := api.Copy(nodeparser.Mask(o, by[api.S(o, "tag")]), "tag", "type", "proto_label", "server", "server_port", "transport_type", "has_obfs", "client_compat", "matched_regions")
+			if tag := original[api.S(o, "tag")]; tag != "" && tag != row["tag"] {
+				row["effective_tag"], row["tag"] = row["tag"], tag
+			}
+			if via := api.S(o, "detour"); via != "" {
+				row["detour"] = via
+			}
+			nodes = append(nodes, row)
 		}
 		res["nodes"], res["total"] = nodes, len(nodes)
 		return res, nil
@@ -415,7 +470,9 @@ func (s *service) prepare(r *http.Request, b api.M, plan *syncPlan) (api.M, *api
 	}
 	switch {
 	case strings.HasSuffix(r.Pattern, "/nodes"):
-		plan.nodes, _ = nodeparser.ReadList(s.SecretsDir, nodeparser.Cache(id), "outbounds")
+		if sub["enabled"] == false {
+			plan.nodes, _ = nodeparser.ReadList(s.SecretsDir, nodeparser.Cache(id), "outbounds")
+		}
 		res["subscription"] = view(sub, api.Obj(metas[id]))
 	case strings.HasSuffix(r.Pattern, "/sync-all"):
 		res["results"] = []api.M{}

@@ -139,6 +139,10 @@ func (r *RuntimeSettingsStore) Preview(p map[string]any) (Runtime, error) {
 	} else {
 		v.ConnAgents = append([]Agent{}, v.ConnAgents...)
 	}
+	if value, ok := p["direct_delay_test_url"]; ok {
+		v.DirectDelayTestURL = str(value)
+	}
+	v.DirectDelayTestURL = directDelayURL(v.DirectDelayTestURL)
 	if !validDelay(v.DelayTestURL) {
 		v.DelayTestURL = DefaultDelayURL
 	}
@@ -151,7 +155,8 @@ func (r *RuntimeSettingsStore) Preview(p map[string]any) (Runtime, error) {
 	}
 	v.KernelFeatureToggles = map[string]bool{}
 	for _, k := range []string{"dns_optimistic", "ruleset_initial_path"} {
-		v.KernelFeatureToggles[k], _ = object(p["kernel_feature_toggles"])[k].(bool)
+		enabled, set := object(p["kernel_feature_toggles"])[k].(bool)
+		v.KernelFeatureToggles[k] = enabled || (!set && k == "ruleset_initial_path")
 	}
 	return v, nil
 }
@@ -170,6 +175,17 @@ func (r *RuntimeSettingsStore) EffectiveGatewayCtlToken(v Runtime) string {
 		}
 	}
 	return ""
+}
+
+func ValidDirectDelayURL(raw string) bool {
+	return strings.HasPrefix(raw, "https://") && validDelay(raw)
+}
+
+func directDelayURL(raw string) string {
+	if ValidDirectDelayURL(raw) {
+		return raw
+	}
+	return DefaultDirectDelayTestURL
 }
 
 func validDelay(raw string) bool {
@@ -217,3 +233,15 @@ func validDelay(raw string) bool {
 
 // ValidDelayURL applies runtime settings constraints to per-group probes.
 func ValidDelayURL(raw string) bool { return validDelay(raw) }
+
+// Restore holds snapshot readers until either every replacement has
+// succeeded or the original files have been reinstated.
+func (r *RuntimeSettingsStore) Restore(apply func() error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := apply(); err != nil {
+		return err
+	}
+	r.generation++
+	return nil
+}

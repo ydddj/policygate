@@ -28,3 +28,10 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# Panel notification credentials and quota state
+notifications.json
+quota_guard.json
+quota_guard_state.json
+device_boosts.json
+remote-access/tailscale.json

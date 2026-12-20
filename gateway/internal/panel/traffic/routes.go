@@ -12,6 +12,8 @@ import (
 )
 
 func (c *TrafficCollector) Register(m *http.ServeMux) {
+	api.Bind(m, "GET /api/runtime/connections/closed", c.closedConnections)
+	api.Bind(m, "DELETE /api/runtime/connections/closed", c.closedConnections)
 	for _, p := range []string{"GET /api/traffic/summary", "GET /api/traffic/leaks", "GET /api/traffic/quota-forecast"} {
 		api.Bind(m, p, c.reports)
 	}
@@ -67,7 +69,7 @@ func (c *TrafficCollector) handle(r *http.Request, b M) (M, *api.Failure) {
 		if len(invalid) > 0 {
 			return api.Fail(422, invalid)
 		}
-		return c.enrich(r.Context(), items), nil
+		return c.Enrich(r.Context(), items), nil
 	case "/api/traffic/devices/sync-unifi":
 		if r.Method == "POST" {
 			return c.devices.Sync(r.Context(), true), nil

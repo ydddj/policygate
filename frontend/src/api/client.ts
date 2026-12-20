@@ -1,12 +1,19 @@
+import type { BoostRequest, DeviceBoost, DeviceOverview } from "../utils/deviceCenter";
+import type { Channel, Delivery, Evaluation, GuardForm, GuardSnapshot, HistoryItem, NotificationConfig } from "../utils/automation";
 import type {
   ExternalSubscriptionsResponse,
   ClashConnectionsSnapshot,
+  ClosedConnectionsResponse,
+  ClashMode,
+  RuntimeMode,
   ConnAgentEntry,
   ConnAgentsResponse,
   DelayTestResponse,
   DeploymentMode,
   DiagnosticsRunResponse,
   DnsActionResponse,
+  BuiltinDnsUpstreamsResponse,
+  BuiltinDnsUpstreamsUpdateRequest,
   DnsConfigDeleteResponse,
   DnsConfigResponse,
   DnsConfigSaveRequest,
@@ -17,6 +24,7 @@ import type {
   DnsRewritesResponse,
   DnsStatusResponse,
   DomainTestResponse,
+  DomainDiagnostics,
   EnrichConnectionsResponse,
   FeatureFlags,
   GatewayCapabilitiesResponse,
@@ -41,6 +49,8 @@ import type {
   ManagedUnifiWansResponse,
   ManagedVerifyProviderRequest,
   ManagedVerifyProviderResponse,
+  ExitProbeResult,
+  NodeExitProbeCache,
   NodesResponse,
   OverlayPreset,
   PipelineLog,
@@ -247,7 +257,47 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+export interface TailscaleConfig {
+  enabled: boolean;
+  hostname: string;
+  advertise_routes: string[];
+  control_url: string;
+  advertise_exit_node: boolean;
+  accept_routes: boolean;
+  ephemeral: boolean;
+  state_directory: string;
+}
+
+export interface TailscaleView extends TailscaleConfig {
+  has_auth_key: boolean;
+  auth_key_preview: string;
+  supported: boolean;
+  kernel_version: string;
+  missing_tag_reason: string;
+  suggested_route: string;
+}
+
+const snapshotPost = (body: string) => ({ method: "POST", headers: REMOTE_ACCESS_CSRF_HEADERS, body });
+
 export const api = {
+  getTailscale: () => req<TailscaleView>("/api/remote-access/tailscale"),
+  saveTailscale: (data: TailscaleConfig & { auth_key?: string; clear_auth_key: boolean }) =>
+    req<TailscaleView>("/api/remote-access/tailscale", {
+      method: "PUT", headers: REMOTE_ACCESS_CSRF_HEADERS, body: JSON.stringify(data),
+    }),
+  exportSnapshot: async (include_secrets: boolean) => {
+    const res = await adminFetch("/api/backup/export", {
+      ...snapshotPost(JSON.stringify({ include_secrets })),
+      headers: { ...REMOTE_ACCESS_CSRF_HEADERS, "Content-Type": "application/json" },
+    });
+    if (!res.ok) throw await parseErrorResponse(res);
+    const name = res.headers.get("Content-Disposition")?.match(/policygate-backup-[0-9-]+\.json/)?.[0];
+    return { blob: await res.blob(), name: name || "policygate-backup.json" };
+  },
+  previewSnapshot: (body: string) =>
+    req<import("../utils/backup").BackupPreview>("/api/backup/preview", snapshotPost(body)),
+  restoreSnapshot: (body: string) =>
+    req<{ ok: true; restored_files: number; needs_publish: true }>("/api/backup/restore", snapshotPost(body)),
   authStatus: () => req<AuthStatus>("/api/auth/status"),
   login: (token: string) => req("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) }),
   logout: () => req("/api/auth/logout", { method: "POST" }),
@@ -271,6 +321,12 @@ export const api = {
       body: JSON.stringify({ raw_yaml }),
     }),
   resetDraft: () => req<PolicyResponse>("/api/policy/reset-draft", { method: "POST" }),
+  diagnoseDomain: (domain: string, signal: AbortSignal, port: 443 | 80 = 443) =>
+    req<DomainDiagnostics>("/api/diagnostics/domain", {
+      method: "POST",
+      body: JSON.stringify({ domain, port }),
+      signal,
+    }),
   testDomain: (query: string) =>
     req<DomainTestResponse>("/api/policy/test-domain", {
       method: "POST",
@@ -303,18 +359,25 @@ export const api = {
     }),
 
   // Nodes
+  getNodeExitProbeCache: () => req<NodeExitProbeCache>("/api/nodes/probe-exit/cache"),
+  probeNodeExit: (nodeName: string, includeSpeedtest = false, signal?: AbortSignal) =>
+    req<ExitProbeResult>("/api/nodes/probe-exit", {
+      method: "POST",
+      body: JSON.stringify({ node_name: nodeName, include_speedtest: includeSpeedtest }),
+      signal,
+    }),
   listNodes: () => req<NodesResponse>("/api/nodes"),
   importNodeUris: (uris: string) =>
     req<NodesResponse>("/api/nodes/import-uri", {
       method: "POST",
       body: JSON.stringify({ uris }),
     }),
-  createNode: (payload: Record<string, unknown>) =>
+  createNode: (payload: Record<string, unknown> & { detour?: string }) =>
     req<NodesResponse>("/api/nodes", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  updateNode: (id: string, payload: Record<string, unknown>) =>
+  updateNode: (id: string, payload: Record<string, unknown> & { detour?: string }) =>
     req<NodesResponse>(`/api/nodes/${id}`, {
       method: "PUT",
       body: JSON.stringify(payload),
@@ -366,6 +429,9 @@ export const api = {
 
   // Live Runtime & Clash Same-Origin Proxy
   getRuntimeOverview: () => req<RuntimeOverview>("/api/runtime/overview"),
+  getRuntimeMode: () => req<RuntimeMode>("/api/runtime/mode"),
+  setRuntimeMode: (mode: ClashMode) =>
+    req<RuntimeMode>("/api/runtime/mode", { method: "PATCH", body: JSON.stringify({ mode }) }),
   testProxyDelays: (names: string[], url?: string, timeout_ms?: number) =>
     req<DelayTestResponse>("/api/runtime/delay-test", {
       method: "POST",
@@ -381,10 +447,40 @@ export const api = {
       body: JSON.stringify({ name: targetName }),
     }),
   getClashConnections: () => req<ClashConnectionsSnapshot>("/api/clash/connections"),
+  getClosedConnections: () => req<ClosedConnectionsResponse>("/api/runtime/connections/closed?limit=500"),
+  clearClosedConnections: () => req<{ ok: boolean }>("/api/runtime/connections/closed", { method: "DELETE" }),
+  deviceOverview: () => req<DeviceOverview>("/api/devices/overview"),
+  boostDevice: (payload: BoostRequest) =>
+    req<{ boost: DeviceBoost; closed_connections: number }>("/api/devices/boosts", { method: "POST", body: JSON.stringify(payload) }),
+  updateBoost: (id: string, payload: Partial<Pick<BoostRequest, "note" | "target_outbound" | "close_connections">> & { extend_minutes?: number }) =>
+    req<{ boost: DeviceBoost; closed_connections: number }>(`/api/devices/boosts/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  revertBoost: (id: string) =>
+    req<{ closed_connections: number }>(`/api/devices/boosts/${encodeURIComponent(id)}?close_connections=1`, { method: "DELETE" }),
+
   closeClashConnection: (id: string) =>
     req<void>(`/api/clash/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   closeAllClashConnections: () =>
     req<void>("/api/clash/connections", { method: "DELETE" }),
+
+  notificationConfig: () => req<NotificationConfig>("/api/notifications/config"),
+  saveNotifications: (payload: Record<string, unknown>) =>
+    req<NotificationConfig>("/api/notifications/config", { method: "PUT", body: JSON.stringify(payload) }),
+  testNotifications: (channel: Channel | "all") =>
+    req<{ results: Delivery[] }>("/api/notifications/test", { method: "POST", body: JSON.stringify({ channel }) }),
+  notificationHistory: () => req<{ history: HistoryItem[] }>("/api/notifications/history?limit=50"),
+
+  quotaGuard: () => req<GuardSnapshot>("/api/quota-guard/rules"),
+  saveGuard: ({ id, ...rule }: GuardForm) =>
+    req("/api/quota-guard/rules" + (id ? "/" + encodeURIComponent(id) : ""), {
+      method: id ? "PUT" : "POST", body: JSON.stringify(rule),
+    }),
+  deleteGuard: (id: string) => req("/api/quota-guard/rules/" + encodeURIComponent(id), { method: "DELETE" }),
+  evaluateGuard: (id: string, dry_run: boolean) =>
+    req<Evaluation>(`/api/quota-guard/rules/${encodeURIComponent(id)}/evaluate`, {
+      method: "POST", body: JSON.stringify({ dry_run }),
+    }),
+  restoreGuard: (id: string) =>
+    req<Evaluation>(`/api/quota-guard/rules/${encodeURIComponent(id)}/restore`, { method: "POST" }),
 
   // VPS Traffic Quota Monitor (KiwiVM / SolusVM)
   listVpsMonitors: () => req<VPSMonitorsResponse>("/api/vps/monitors"),
@@ -563,6 +659,17 @@ export const api = {
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify({ enabled }),
     }),
+  updateBuiltinDnsUpstreams: (payload: BuiltinDnsUpstreamsUpdateRequest) =>
+    req<BuiltinDnsUpstreamsResponse>("/api/dns/upstreams", {
+      method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  resetBuiltinDnsUpstreams: () =>
+    req<BuiltinDnsUpstreamsResponse>("/api/dns/upstreams", {
+      method: "DELETE",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+    }),
 
   // One-Click Chain Diagnostics
   runDiagnostics: () => req<DiagnosticsRunResponse>("/api/diagnostics/run", { method: "POST" }),
@@ -599,6 +706,7 @@ export const api = {
     sub_fetch_proxy?: string;
     conn_agents?: ConnAgentEntry[];
     delay_test_url?: string;
+    direct_delay_test_url?: string;
     diag_domestic_domain?: string;
     diag_overseas_domain?: string;
     diag_dns_server?: string;

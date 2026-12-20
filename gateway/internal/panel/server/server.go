@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"path"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
+	"policygate/gateway/internal/panel/backup"
 	"policygate/gateway/internal/panel/compiler"
 	"policygate/gateway/internal/panel/config"
 	"policygate/gateway/internal/panel/devices"
@@ -21,6 +23,7 @@ import (
 	"policygate/gateway/internal/panel/iptv"
 	"policygate/gateway/internal/panel/kernelcaps"
 	"policygate/gateway/internal/panel/nodeparser"
+	"policygate/gateway/internal/panel/notify"
 	"policygate/gateway/internal/panel/publish"
 	"policygate/gateway/internal/panel/remoteaccess"
 	"policygate/gateway/internal/panel/rulesets"
@@ -89,11 +92,12 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		})
 	}
 	state := &api.State{PolicyStore: st, Config: cfg, Settings: rt}
-	nodeparser.Register(m, state)
+	nodeparser.Register(m, state, compiler.NodeDetours)
 	drivers := &gwdriver.Manager{State: state}
 	if len(core) > 0 {
 		drivers.Local = core[0]
 	}
+	registerExitProbe(m, drivers)
 	idx := rulesets.Register(m, state, drivers)
 	kernel := kernelcaps.Register(m, state)
 	kernel.Drivers = drivers
@@ -107,6 +111,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 		return nil, err
 	}
 	collector.Register(m)
+	live.ConnectionsClosed = collector.ConnectionsClosed
 	resolver := &dns.Manager{Manager: drivers, DeviceSnapshot: func() func(string) (string, string) { return registry.Snapshot().Resolve }}
 	resolver.Register(m)
 	prefs := &settings.Service{Devices: registry, Reconnect: collector.Reconnect, Manager: drivers, Kernel: kernel, AGHConfigured: func() bool { return resolver.URL() != "" }}
@@ -127,21 +132,64 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	pub.Remote = ra
 	compiler.Register(m, state, idx, ra.DraftChanged)
 	diagnostics.Register(m, resolver, ra.CachedDiagnostics)
+	diagnostics.RegisterDomain(m, drivers, idx, collector)
 	ra.Register(m)
+	ra.Kernel = kernel
+	ra.RegisterTailscale(m)
 	pub.Register(m)
-	subscriptions.Register(m, state, pub.Auto)
+	center := pub.DeviceCenter(registry)
+	center.Enrich = collector.Enrich
+	center.Closed = collector.ConnectionsClosed
+	center.Register(m)
+	alerts := notify.New(state)
+	alerts.Register(m)
+	snapshots := &backup.Service{State: state, Version: gateway.Version, Begin: pub.BeginRestore, ReloadNotifications: alerts.Reload, Reconnect: collector.Reconnect}
+	snapshots.Register(m)
+	guard := vps.NewGuard(monitors, alerts)
+	guard.Register(m)
+	subs := subscriptions.Register(m, state, pub.Auto)
+	subs.NotifyFailure = func(id string, publish bool) {
+		message := "外部订阅同步失败，请在节点与订阅中查看详情。"
+		if publish {
+			message = "订阅同步后自动发布校验失败，请检查草稿。"
+		}
+		alerts.Emit(id, notify.Event{Event: "sub_sync_failed", Severity: "error", Title: "订阅更新异常", Message: message, Details: api.M{"subscription_id": id, "auto_publish": publish}}, false)
+	}
+	ra.CertAlert = func(fq string, failed bool) {
+		message := "托管证书已进入续签期，请检查远程接入状态。"
+		if failed {
+			message = "托管证书续签或交付失败，请检查远程接入状态。"
+		}
+		alerts.Emit(fq, notify.Event{Event: "cert_expiring", Severity: "warning", Title: "远程接入证书提醒", Message: message}, false)
+	}
 	subdelivery.Register(m, state, iptv.Register(m, state, spa(cfg.FrontendDistDir)))
 	handler := a.Middleware(cors(m))
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Panel{cancel: cancel, collector: collector}
 	ra.Reconcile(ctx)
+	p.launch(func() {
+		failed := false
+		loop(ctx, time.Second, 30*time.Second, func() {
+			err := center.Expire(ctx)
+			if err != nil && !failed && ctx.Err() == nil {
+				log.Print("设备临时加速恢复失败，将在下一次检查重试")
+			}
+			failed = err != nil
+		})
+	})
+	p.launch(func() { alerts.Run(ctx) })
+	p.launch(func() { loop(ctx, 15*time.Second, 5*time.Minute, func() { guard.Check(ctx) }) })
+	p.launch(func() { loop(ctx, time.Minute, 5*time.Minute, func() { alerts.CheckGateway(ctx) }) })
+	if cfg.SubAutoRefresh {
+		p.launch(func() { loop(ctx, time.Minute, 5*time.Minute, func() { subs.RefreshDue(ctx) }) })
+	}
 	p.launch(func() { idx.Run(ctx) })
 	p.launch(func() { loop(ctx, 30*time.Second, time.Minute, func() { ra.BackgroundDNS(ctx) }) })
 	p.launch(func() { loop(ctx, time.Minute, time.Hour, func() { ra.BackgroundACME(ctx) }) })
 	if cfg.TrafficCollectorEnabled {
 		p.launch(func() { collector.Run(ctx) })
-		p.launch(func() { loop(ctx, 3*time.Second, 10*time.Minute, func() { registry.Sync(ctx, false) }) })
 	}
+	p.launch(func() { loop(ctx, 3*time.Second, 10*time.Minute, func() { registry.Sync(ctx, false) }) })
 	if cfg.VPSAutoRefresh {
 		p.launch(func() { loop(ctx, 5*time.Second, 30*time.Minute, func() { monitors.Refresh(ctx, "", false) }) })
 	}
