@@ -6,6 +6,8 @@ PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-
 
 在 AIO 或原生双容器部署中，打开「节点与订阅」，点击自建节点或订阅节点旁的「出口体检」。隔离探针沿节点的中转路径检查公网 IP、地区、ASN 和流媒体及 AI 服务可达性，不切换在线策略组。中转指向分组时取首个可用节点。结果在面板内存中保留 30 分钟，单节点下载测速需手动启动，每次约消耗 10 MB 流量。
 
+在「出口体检 → 去程路由」可从网关直连追踪节点（结果缓存 5 分钟），也可在「实时总览」输入公网 IP 或域名。追踪绕过本机代理，不含回程。骨干标签按 IP 和 ASN 推测，不能证明线路等级。默认向 NextTrace API 查询沿途 IP 的归属地，可勾选跳过或在服务不可用时自动降级。
+
 - **Tailscale 无公网接入**。在「系统设置」为原生网关填写 Auth Key 和家庭网段，预演发布后在控制台批准路由。需要 sing-box 1.12+ 和 `with_tailscale`，出口节点默认关闭。可选填 Headscale 控制地址。
 - **规则集冷启动**。在网关持久卷的 `/var/lib/policygate-gateway/rulesets/` 放入与规则集标签同名的二进制文件（如 `geosite-cn.srs`），刷新内核探测并发布。1.14+ 可通过 `initial_path` 先加载本地种子，再在线更新。
 - **配置快照**。管理员可在「系统设置」导出 JSON、校验并预览恢复内容。敏感凭据需单独勾选，含密钥的文件请离线保管。恢复保留当前登录口令和订阅令牌，需另行预演发布。网关独立管理的 DNS 重写、缓存和临时加速不随面板迁移。
@@ -26,6 +28,8 @@ PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-
 发布后可用 `docker pull ghcr.io/jsl9208/policygate:2.0.1` 拉取 AIO（版本号按 Release 替换，去掉前缀 `v`）。面板和网关分别使用同一命名空间下的 `policygate-panel` 和 `policygate-gateway`。三个镜像均支持 `linux/amd64` 和 `linux/arm64`。Compose 默认使用这些预构建镜像。用 `POLICYGATE_VERSION` 统一选版本，或用 `GATEWAY_IMAGE`、`PANEL_IMAGE`、`AIO_IMAGE` 指定含标签的完整镜像引用。旧版分开填写仓库和标签的用户请合并为 `GATEWAY_IMAGE=仓库:标签`，该变量优先于 `GATEWAY_IMAGE_TAG`。
 
 默认运行镜像不含 Python、Node.js、Git、Perl、OpenSSH 客户端、OpenSSL 命令、curl 或 Mihomo。前端在构建阶段编译。需要本地 Mihomo 校验时，在对应环境文件中设置 `INCLUDE_MIHOMO=1` 并重建面板或 AIO。AIO 与独立网关默认使用经 SHA256 校验的官方 sing-box 1.14.9 静态 musl 构建。
+
+感谢 [NextTrace（nxtrace/NTrace-core）](https://github.com/nxtrace/NTrace-core/tree/v1.7.7) 项目。AIO 与网关镜像默认包含经官方 SHA256 校验的 `nexttrace-tiny` v1.7.7（约 5 MB，[GPL-3.0](https://github.com/nxtrace/NTrace-core/blob/v1.7.7/LICENSE)）。构建时可用 `--build-arg INCLUDE_NEXTTRACE=0` 裁剪。独立面板不包含该程序。
 
 ## 启动 AIO
 
@@ -86,7 +90,17 @@ curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 
 在「节点与订阅 → 自建节点」添加 VPS 监控，再为可手动选择的策略组创建护航规则。默认在用量达到 80% 时预警，达到 90% 时降级，回落至 20% 或以下时恢复。巡检间隔为 5 分钟，试运行只读取缓存和网关状态。用量过期时先刷新监控。手动恢复后若用量仍高，下次巡检会再次降级。若要停止护航并保留原出口，请先停用规则再恢复。
 
-请同时持久化 `DATA_DIR/quota_guard.json` 和 `DATA_DIR/quota_guard_state.json`。后者保存各策略组切换前的出口，面板重启后仍可恢复。删除规则会丢弃该记录，当前出口保持不变。
+### 阿里云 CDT 流量监控与熔断
+
+VPS 监控支持阿里云 CDT，按账号统计所选区域（中国内地 / 非中国内地）的公网出站流量，月额度默认 20 / 200 GB，可修改。只看用量时，RAM 子账号授予 CDT 只读权限即可。
+
+「超额自动熔断」默认关闭。开启后，用量达到阈值（默认 95%）时，面板会向实例的安全组添加最高优先级的拒绝规则，阻断外部 IPv4 访问，仅保留 SSH 22 端口；月度重置后自动删除，不改动已有规则。熔断另需 `ecs:DescribeInstanceAttribute`、`ecs:DescribeSecurityGroupAttribute`、`ecs:AuthorizeSecurityGroup`、`ecs:RevokeSecurityGroup` 权限。可用「演练」验证权限，演练规则只针对测试地址。
+
+熔断不拦截 IPv6 入站和实例主动发出的流量，也会影响同一安全组内的其他实例。面板停机时不会触发。
+
+若熔断后密钥或实例已失效，请先在阿里云控制台手动清理安全组规则，再点击监控卡片上的「强制清除」，清除本地熔断状态并关闭自动熔断开关。
+
+请同时持久化 `DATA_DIR/cdt_fuse_state.json`、`DATA_DIR/quota_guard.json` 和 `DATA_DIR/quota_guard_state.json`。最后一个文件保存各策略组切换前的出口，面板重启后仍可恢复。删除规则会丢弃该记录，当前出口保持不变。
 
 ## 文档与组件
 

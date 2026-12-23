@@ -50,6 +50,8 @@ import type {
   ManagedVerifyProviderRequest,
   ManagedVerifyProviderResponse,
   ExitProbeResult,
+  RouteTraceResult,
+  TraceNode,
   NodeExitProbeCache,
   NodesResponse,
   OverlayPreset,
@@ -91,6 +93,7 @@ import type {
   UniFiSettingsResponse,
   UniFiSyncResponse,
   UniFiTestResponse,
+  VPSMonitor,
   VPSMonitorsResponse,
   VPSTestResponse,
 } from "../types";
@@ -359,6 +362,12 @@ export const api = {
     }),
 
   // Nodes
+  traceRoute: (input: (TraceNode & { refresh: boolean } | { target: string; port?: number }) & {
+    protocol: RouteTraceResult["protocol"]; disable_geoip: boolean; max_hops?: number;
+  }, signal: AbortSignal) =>
+    req<RouteTraceResult>("tag" in input ? "/api/nodes/trace" : "/api/diagnostics/trace", {
+      method: "POST", headers: { "X-PolicyGate-CSRF": "1" }, body: JSON.stringify(input), signal,
+    }),
   getNodeExitProbeCache: () => req<NodeExitProbeCache>("/api/nodes/probe-exit/cache"),
   probeNodeExit: (nodeName: string, includeSpeedtest = false, signal?: AbortSignal) =>
     req<ExitProbeResult>("/api/nodes/probe-exit", {
@@ -482,7 +491,7 @@ export const api = {
   restoreGuard: (id: string) =>
     req<Evaluation>(`/api/quota-guard/rules/${encodeURIComponent(id)}/restore`, { method: "POST" }),
 
-  // VPS Traffic Quota Monitor (KiwiVM / SolusVM)
+  // VPS Traffic Quota Monitor (KiwiVM / SolusVM / Aliyun CDT)
   listVpsMonitors: () => req<VPSMonitorsResponse>("/api/vps/monitors"),
   createVpsMonitor: (payload: Record<string, unknown>) =>
     req<VPSMonitorsResponse>("/api/vps/monitors", {
@@ -503,6 +512,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(monitor_id ? { monitor_id } : {}),
     }),
+  drillVpsFuse: (id: string) =>
+    req<{ ok: boolean; error?: string }>(`/api/vps/monitors/${encodeURIComponent(id)}/fuse-drill`, { method: "POST" }),
+  clearVpsFuse: (id: string) =>
+    req<{ ok: boolean; monitors: VPSMonitor[] }>(`/api/vps/monitors/${encodeURIComponent(id)}/fuse-clear`, { method: "POST" }),
   testVpsMonitor: (payload: Record<string, unknown>) =>
     req<VPSTestResponse>("/api/vps/test", {
       method: "POST",

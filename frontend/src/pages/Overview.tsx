@@ -25,6 +25,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, recheckSession } from "../api/client";
+import { RouteTraceCard } from "../components/RouteTraceCard";
 import { ChainDiagnosticsPanel } from "../components/ChainDiagnosticsPanel";
 import { formatKernelSourceBadge } from "../components/GatewayKernelCapabilitiesCard";
 import { ModeSwitch, type ModeControl } from "../components/ModeSwitch";
@@ -51,6 +52,7 @@ import {
   formatGB,
   formatSpeed,
   quotaColor,
+  VPS_PROVIDER_LABELS,
 } from "../utils/format";
 import {
   classifyLatencyBucket,
@@ -217,6 +219,7 @@ export function Overview({
     };
   }, []);
 
+  const [traceAvailable, setTraceAvailable] = useState(features?.nexttrace_available === true);
   const [gatewayKernel, setGatewayKernel] = useState(features?.gateway_kernel ?? null);
   const { loadOverview } = modeControl;
   const overviewGeneration = useRef(0);
@@ -239,6 +242,7 @@ export function Overview({
         void api.getFeatures().then((latest) => {
           if (mountedRef.current && generation === overviewGeneration.current) {
             setGatewayKernel(latest.gateway_kernel ?? null);
+            setTraceAvailable(latest.nexttrace_available === true);
           }
         }).catch(() => {
           if (mountedRef.current && generation === overviewGeneration.current) {
@@ -1218,6 +1222,8 @@ export function Overview({
         />
       )}
 
+      {traceAvailable && !isClientOnly && <RouteTraceCard />}
+
       {/* AdGuard Home DNS Summary Card */}
       <div
         className="pp-card p-3.5 flex flex-wrap items-center justify-between gap-3 cursor-pointer transition hover:opacity-95"
@@ -1592,7 +1598,7 @@ export function Overview({
               style={{ background: "var(--surface-2)", border: "1px dashed var(--border)" }}
             >
               <div style={{ color: "var(--text-secondary)" }}>
-                接入 BandwagonHost (KiwiVM) 或 SolusVM API，实时追踪每月计费流量（自动计入倍率）、重置倒计时与超限预警。
+                接入 BandwagonHost (KiwiVM)、SolusVM 或阿里云 CDT API，实时追踪每月计费流量（自动计入倍率）、重置倒计时与超限预警。
               </div>
               <button className="pp-btn pp-btn-primary text-xs" onClick={() => onGoVpsConfig(true)}>
                 <Plus size={13} /> 配置 VPS 监控
@@ -1626,7 +1632,7 @@ export function Overview({
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-semibold text-[13px]">{m.name}</span>
-                          <span className="pp-chip text-[10px] uppercase">{m.provider}</span>
+                          <span className="pp-chip text-[10px]">{VPS_PROVIDER_LABELS[m.provider] ?? m.provider}</span>
                           {m.node_name && <span className="pp-chip pp-chip-scene text-[10px]">{m.node_name}</span>}
                           {u && u.multiplier !== 1 && (
                             <span
