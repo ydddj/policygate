@@ -41,6 +41,7 @@ func (s *Service) Register(m *http.ServeMux) {
 		"POST /api/vps/monitors/{monitor_id}/fuse-clear",
 		"POST /api/vps/test",
 		"POST /api/vps/refresh",
+		"POST /api/vps/reorder",
 	} {
 		api.Bind(m, p, s.handle)
 	}
@@ -274,6 +275,13 @@ func validate(m M) string {
 			return "阿里云 CDT 监控必须填写 AccessKey ID 与 AccessKey Secret"
 		}
 		return validateFuse(m)
+	} else if m["provider"] == nezhaProvider {
+		if host(api.S(m, "api_host")) == "" {
+			return "哪吒面板地址格式无效"
+		}
+		if !nezhaID.MatchString(api.S(m, "veid")) {
+			return "哪吒监控必须填写服务器 ID（数字）"
+		}
 	} else {
 		if api.S(m, "veid") == "" {
 			return "BandwagonHost KiwiVM 监控必须填写 VEID"
@@ -307,6 +315,12 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		}
 		return M{"monitors": s.List()}, nil
 	}
+	if r.URL.Path == "/api/vps/reorder" {
+		if failure := s.reorder(b); failure != nil {
+			return nil, failure
+		}
+		return M{"monitors": s.List()}, nil
+	}
 	if strings.HasSuffix(r.URL.Path, "/fuse-drill") {
 		if find(s.List(), id) == nil {
 			return api.Fail(404, "VPS 监控项不存在")
@@ -334,8 +348,8 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 	if !test && (create || b["node_name"] != nil) {
 		invalid.String(b, "node_name", false, 0, 0)
 	}
-	if value, present := b["provider"]; present && (create || test || value != nil) && value != "kiwivm" && value != "solusvm" && value != cdtProvider {
-		invalid.Add("literal_error", "Input should be 'kiwivm', 'solusvm' or 'aliyun_cdt'", "body", "provider")
+	if value, present := b["provider"]; present && (create || test || value != nil) && value != "kiwivm" && value != "solusvm" && value != cdtProvider && value != nezhaProvider {
+		invalid.Add("literal_error", "Input should be 'kiwivm', 'solusvm', 'aliyun_cdt' or 'nezha'", "body", "provider")
 	}
 	if value := b["cdt_scope"]; value != nil && value != cdtOverseas && value != cdtMainland {
 		invalid.Add("literal_error", "Input should be 'overseas' or 'mainland'", "body", "cdt_scope")
@@ -370,7 +384,7 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		}
 	}
 	for _, k := range []string{"veid", "api_key", "api_hash", "api_host"} {
-		if create && k == "api_key" {
+		if create && k == "api_key" && b["provider"] != nezhaProvider {
 			invalid.String(b, k, true, 1, 0)
 		} else if create || test || b[k] != nil {
 			invalid.String(b, k, false, 0, 0)
@@ -424,14 +438,45 @@ func (s *Service) handle(r *http.Request, b M) (M, *api.Failure) {
 		return M{"ok": true, "monitors": s.List()}, nil
 	}
 	id = api.S(rec, "id")
-	// Editing a CDT scope or allowance drops the cached usage; fetch it again.
-	if (create || rec["provider"] == cdtProvider) && rec["enabled"] != false {
+	// Editing a CDT scope or a Nezha server drops the cached usage; fetch it again.
+	if (create || rec["provider"] == cdtProvider || rec["provider"] == nezhaProvider) && rec["enabled"] != false {
 		if s.Refresh(r.Context(), id, true) != nil {
 			return api.Fail(500, "刷新失败")
 		}
 	}
 	list := s.List()
 	return M{"monitor": find(list, id), "monitors": list}, nil
+}
+
+// reorder saves the display order. The list must name every monitor exactly
+// once, so a stale page can neither drop nor resurrect one.
+func (s *Service) reorder(b M) *api.Failure {
+	s.fuseMu.Lock() // edits write back rows they loaded before a cloud call
+	defer s.fuseMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, _, err := s.load()
+	if err != nil {
+		_, f := api.Fail(500, "读取失败")
+		return f
+	}
+	ids := api.Arr(b["ids"])
+	next, seen := make([]M, 0, len(rows)), map[string]bool{}
+	for _, v := range ids {
+		id, _ := v.(string)
+		if m := find(rows, id); m != nil && !seen[id] {
+			next, seen[id] = append(next, m), true
+		}
+	}
+	if len(next) != len(rows) || len(ids) != len(rows) {
+		_, f := api.Fail(409, "监控列表已变化，请重新排序")
+		return f
+	}
+	if store.WriteJSON(filepath.Join(s.SecretsDir, monitorsFile), M{"monitors": next}) != nil {
+		_, f := api.Fail(500, "写入失败")
+		return f
+	}
+	return nil
 }
 
 func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove bool) (M, *api.Failure) {
@@ -499,12 +544,13 @@ func (s *Service) edit(ctx context.Context, id string, b M, create, test, remove
 	newProvider := api.S(m, "provider")
 	// KiwiVM always uses its fixed endpoint, regardless of a stale api_host.
 	changed := old != nil && (oldProvider != newProvider ||
-		newProvider == "solusvm" && !strings.EqualFold(host(api.S(old, "api_host")), host(api.S(m, "api_host"))))
+		(newProvider == "solusvm" || newProvider == nezhaProvider) && !strings.EqualFold(host(api.S(old, "api_host")), host(api.S(m, "api_host"))))
 	for _, k := range []string{"api_key", "api_hash"} {
 		if value := api.S(b, k); value != "" {
 			m[k] = value
 		} else if changed {
-			if k == "api_key" || newProvider != "kiwivm" {
+			// Nezha tokens are optional: drop the old one instead of forwarding it.
+			if newProvider != nezhaProvider && (k == "api_key" || newProvider != "kiwivm") {
 				return api.Bad("更换提供商或 API Host 需显式输入密钥")
 			}
 			m[k] = ""

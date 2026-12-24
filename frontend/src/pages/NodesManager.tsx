@@ -36,7 +36,7 @@ import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import { useMoveFlash, useTouchOrCompact } from "../hooks/useUiMotion";
-import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep } from "../utils/uiHelpers";
+import { computeDragPreviewOrder, hasOrderChanged, moveItemByStep, reorderItemsByKeyOrder } from "../utils/uiHelpers";
 import type {
   ExitProbeResult,
   TraceNode,
@@ -320,6 +320,15 @@ export function NodesManager({
 
   // VPS Traffic Quota Monitors (KiwiVM / SolusVM / Aliyun CDT)
   const [vpsMonitors, setVpsMonitors] = useState<VPSMonitor[]>([]);
+  const [savingVpsOrder, setSavingVpsOrder] = useState(false);
+  const [vpsDrag, setVpsDrag] = useState<{ draggedId: string; previewOrder: string[] } | null>(null);
+  const vpsDragRef = useRef<{
+    draggedId: string;
+    initialOrder: string[];
+    previewOrder: string[];
+    rafId: number | null;
+  } | null>(null);
+  const vpsCardRefs = useRef(new Map<string, HTMLDivElement>());
   const [refreshingVps, setRefreshingVps] = useState(false);
   const [clearingFuseId, setClearingFuseId] = useState<string | null>(null);
   const [drillingFuseId, setDrillingFuseId] = useState<string | null>(null);
@@ -388,12 +397,54 @@ export function NodesManager({
     }
   };
 
+  const orderVpsMonitors = (ids: string[]) =>
+    reorderItemsByKeyOrder(vpsMonitors, vpsMonitors.map((m) => m.id), ids);
+  const displayedVpsMonitors = vpsDrag ? orderVpsMonitors(vpsDrag.previewOrder) : vpsMonitors;
+
+  const clearVpsDrag = () => {
+    if (vpsDragRef.current?.rafId != null) window.cancelAnimationFrame(vpsDragRef.current.rafId);
+    vpsDragRef.current = null;
+    setVpsDrag(null);
+  };
+
+  const saveVpsOrder = async (ids: string[]): Promise<boolean> => {
+    setSavingVpsOrder(true);
+    // Show the new order at once; the reply or a reload settles it.
+    setVpsMonitors(orderVpsMonitors(ids));
+    try {
+      const res = await api.reorderVpsMonitors(ids);
+      setVpsMonitors(res.monitors || []);
+      return true;
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+      setVpsMonitors(vpsMonitors);
+      await loadVpsMonitors();
+      return false;
+    } finally {
+      setSavingVpsOrder(false);
+    }
+  };
+
+  const commitVpsDragDrop = () => {
+    const active = vpsDragRef.current;
+    clearVpsDrag();
+    if (active && hasOrderChanged(active.initialOrder, active.previewOrder)) {
+      void saveVpsOrder(active.previewOrder);
+    }
+  };
+
+  const stepVpsOrder = async (id: string, index: number, delta: -1 | 1) => {
+    const { next, moved } = moveItemByStep(vpsMonitors.map((m) => m.id), index, delta);
+    if (!savingVpsOrder && moved && (await saveVpsOrder(next))) triggerFlash(id);
+  };
+
   const monitorByNodeName = useMemo(() => {
     const map = new Map<string, VPSMonitor>();
     for (const m of vpsMonitors) {
-      if (m.node_name && m.enabled) {
-        map.set(m.node_name, m);
-      }
+      if (!m.node_name || !m.enabled) continue;
+      // Show the most used quota when several share a node, whatever the card order.
+      const cur = map.get(m.node_name);
+      if (!cur || (m.usage?.used_pct ?? -1) > (cur.usage?.used_pct ?? -1)) map.set(m.node_name, m);
     }
     return map;
   }, [vpsMonitors]);
@@ -1695,33 +1746,104 @@ export function NodesManager({
                 className="rounded-lg p-5 text-center text-xs space-y-2"
                 style={{ background: "var(--surface-2)", border: "1px dashed var(--border)", color: "var(--text-muted)" }}
               >
-                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）、SolusVM 控制面板 API 与阿里云 CDT（AccessKey）。</div>
+                <div>尚未配置 VPS 流量监控。支持 KiwiVM（VEID + API Key）、SolusVM 控制面板 API、阿里云 CDT（AccessKey）与哪吒探针。</div>
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {vpsMonitors.map((m) => {
+              <div
+                className="grid grid-cols-1 md:grid-cols-2 gap-3"
+                onDragOver={(e) => {
+                  if (!vpsDragRef.current) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                }}
+                onDrop={(e) => {
+                  if (!vpsDragRef.current) return;
+                  e.preventDefault();
+                  commitVpsDragDrop();
+                }}
+              >
+                {displayedVpsMonitors.map((m, mIdx) => {
+                  const canDrag = vpsMonitors.length > 1 && !savingVpsOrder && !isTouchOrCompact;
+                  const isPlaceholder = vpsDrag?.draggedId === m.id;
                   const u = m.usage;
                   const bar = u ? quotaColor(u.used_pct, m.warn_threshold_pct, u.suspended) : "var(--border)";
                   const isBusy = refreshingVpsId === m.id;
                   return (
                     <div
                       key={m.id}
-                      className="rounded-xl p-3 space-y-2 text-xs"
+                      ref={(el) => {
+                        if (el) vpsCardRefs.current.set(m.id, el);
+                        else vpsCardRefs.current.delete(m.id);
+                      }}
+                      draggable={canDrag}
+                      onDragStart={(e) => {
+                        if (!canDrag) {
+                          e.preventDefault();
+                          return;
+                        }
+                        e.dataTransfer.effectAllowed = "move";
+                        e.dataTransfer.setData("text/plain", m.name);
+                        const initialOrder = vpsMonitors.map((item) => item.id);
+                        // Restyle after the browser has captured the drag image.
+                        const rafId = window.requestAnimationFrame(() => {
+                          const cur = vpsDragRef.current;
+                          if (cur?.draggedId !== m.id) return;
+                          cur.rafId = null;
+                          setVpsDrag({ draggedId: m.id, previewOrder: cur.previewOrder });
+                        });
+                        vpsDragRef.current = { draggedId: m.id, initialOrder, previewOrder: initialOrder, rafId };
+                      }}
+                      onDragOver={(e) => {
+                        const cur = vpsDragRef.current;
+                        if (!cur || cur.draggedId === m.id) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const from = vpsCardRefs.current.get(cur.draggedId)?.getBoundingClientRect();
+                        // Cards in one grid row share a top edge whatever their height. Rows need a
+                        // midpoint check too, or the preview flickers when their heights differ.
+                        const crossRow = Boolean(from && Math.abs(rect.top - from.top) > 4);
+                        const next = computeDragPreviewOrder(
+                          cur.previewOrder,
+                          cur.draggedId,
+                          m.id,
+                          crossRow ? e.clientY : e.clientX,
+                          crossRow ? rect.top + rect.height / 2 : rect.left + rect.width / 2
+                        );
+                        if (next === cur.previewOrder) return;
+                        if (cur.rafId != null) window.cancelAnimationFrame(cur.rafId);
+                        cur.rafId = null;
+                        cur.previewOrder = next;
+                        setVpsDrag({ draggedId: cur.draggedId, previewOrder: next });
+                      }}
+                      onDragEnd={clearVpsDrag}
+                      className={`rounded-xl p-3 space-y-2 text-xs ${
+                        canDrag ? "cursor-grab active:cursor-grabbing" : ""
+                      } ${getFlashClass(m.id)}`}
                       style={{
-                        background: "var(--surface-2)",
-                        border: `1px solid ${
+                        background: isPlaceholder
+                          ? "color-mix(in srgb, var(--accent) 10%, transparent)"
+                          : "var(--surface-2)",
+                        border: isPlaceholder ? "1px dashed var(--accent)" : `1px solid ${
                           m.status === "critical" || m.status === "suspended"
                             ? "var(--critical)"
                             : m.status === "warn"
                             ? "var(--warning)"
                             : "var(--border)"
                         }`,
-                        opacity: m.enabled ? 1 : 0.6,
+                        opacity: isPlaceholder ? 0.55 : m.enabled ? 1 : 0.6,
                       }}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
+                            {vpsMonitors.length > 1 && (
+                              <span
+                                className="pg-desktop-only shrink-0 -ml-1"
+                                style={{ color: "var(--text-muted)" }}
+                                title="拖拽调整顺序"
+                              >
+                                <GripVertical size={14} />
+                              </span>
+                            )}
                             <span className="font-semibold text-[13px]">{m.name}</span>
                             <span className="pp-chip text-[10px]">{VPS_PROVIDER_LABELS[m.provider] ?? m.provider}</span>
                             {m.node_name && <span className="pp-chip pp-chip-scene text-[10px]">{m.node_name}</span>}
@@ -1732,12 +1854,38 @@ export function NodesManager({
                               ? `VEID: ${m.veid}`
                               : m.provider === "aliyun_cdt"
                               ? `月额度 ${m.quota_gb} GB`
+                              : m.provider === "nezha"
+                              ? `${m.api_host} · 服务器 ${m.veid}`
                               : m.api_host}{" "}
                             · Key: {m.api_key_masked || "-"} · 告警阈值{" "}
                             {m.warn_threshold_pct}%
                           </div>
                         </div>
                         <div className="inline-flex items-center gap-1 shrink-0">
+                          {vpsMonitors.length > 1 && (
+                            <span className="pg-touch-only items-center gap-1">
+                              <button
+                                type="button"
+                                className="pp-btn !p-1.5 min-w-[28px] min-h-[28px]"
+                                disabled={savingVpsOrder || mIdx === 0}
+                                onClick={() => void stepVpsOrder(m.id, mIdx, -1)}
+                                title="上移"
+                                aria-label={`上移 ${m.name}`}
+                              >
+                                <ArrowUp size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="pp-btn !p-1.5 min-w-[28px] min-h-[28px]"
+                                disabled={savingVpsOrder || mIdx >= vpsMonitors.length - 1}
+                                onClick={() => void stepVpsOrder(m.id, mIdx, 1)}
+                                title="下移"
+                                aria-label={`下移 ${m.name}`}
+                              >
+                                <ArrowDown size={13} />
+                              </button>
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="pp-btn !p-1"
@@ -2734,6 +2882,7 @@ export function NodesManager({
                 <option value="kiwivm">KiwiVM API</option>
                 <option value="solusvm">SolusVM API</option>
                 <option value="aliyun_cdt">阿里云 CDT</option>
+                <option value="nezha">哪吒探针</option>
               </select>
             </div>
             <div>
@@ -2788,6 +2937,47 @@ export function NodesManager({
                     required={!editingVpsId}
                   />
                 </div>
+              </>
+            ) : vpsForm.provider === "nezha" ? (
+              <>
+                <div>
+                  <label className="block mb-1 font-medium">哪吒面板地址（域名）</label>
+                  <input
+                    className="pp-input w-full mono"
+                    placeholder="例如：nezha.example.com"
+                    value={vpsForm.api_host}
+                    onChange={(e) => setVpsForm({ ...vpsForm, api_host: e.target.value })}
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 font-medium">服务器 ID</label>
+                  <input
+                    className="pp-input w-full mono"
+                    inputMode="numeric"
+                    pattern="[1-9][0-9]*"
+                    title="哪吒后台服务器列表中的数字 ID"
+                    placeholder="例如：44"
+                    value={vpsForm.veid}
+                    onChange={(e) => setVpsForm({ ...vpsForm, veid: e.target.value })}
+                    required
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block mb-1 font-medium">
+                    API Token（{editingVpsId ? "留空保持不变，更换面板地址后需重填" : "可选，面板公开时不用填"}）
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    className="pp-input w-full mono"
+                    value={vpsForm.api_key}
+                    onChange={(e) => setVpsForm({ ...vpsForm, api_key: e.target.value })}
+                  />
+                </div>
+                <p className="sm:col-span-2 m-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  额度、用量和重置日取自哪吒的周期流量告警规则，请先在哪吒为该服务器添加；有多条时取额度最大的一条。统计的是网卡流量，可能与商家账单略有出入。
+                </p>
               </>
             ) : vpsForm.provider === "aliyun_cdt" ? (
               <>

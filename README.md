@@ -1,15 +1,20 @@
 # PolicyGate v2.0
 
-PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-box、Mihomo 和 Surge 配置。Web 面板提供发布预演、历史回滚、DNS 管理和流量统计。
+PolicyGate 是统一网关控制与策略中心，用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-box、Mihomo 和 Surge 配置。Web 面板提供发布预演、历史回滚、DNS 管理和流量统计。
+
+**态势大屏**（`/dashboard`）用离线地球展示节点分布，汇总实时吞吐、DNS、VPS 配额和每 15 分钟采集的延迟趋势。浏览器不请求外部地图或定位服务。链路巡检按需运行。
+
+缺少本地网关起点时，支持 NextTrace 的原生网关会自动追踪前 6 跳，使用首个有坐标的公网跳点估算起点。NextTrace 可能联网解析跳点归属地，面板的地理缓存不保存 IP 地址。自动起点缓存 30 天，失败后 30 分钟内不重试。也可在「核心网关 → 本地网关起点」离线选择城市。手动起点会一直保留，直到选择「恢复自动校准」。
 
 **设备中心**（`/devices`）汇总 UniFi 设备、容器、实时连接与固定策略。管理员可按 IP 或网段临时切换网关出口（5 分钟至 24 小时），随时续期或恢复，到期自动还原。临时加速仅作用于已同步的网关，不改写 `policy.yaml` 或 Mihomo、Surge 订阅。仅客户端模式可查看设备。切换与恢复会重载网关，可能短暂中断其他连接，续期无需重载。
 
 在 AIO 或原生双容器部署中，打开「节点与订阅」，点击自建节点或订阅节点旁的「出口体检」。隔离探针沿节点的中转路径检查公网 IP、地区、ASN 和流媒体及 AI 服务可达性，不切换在线策略组。中转指向分组时取首个可用节点。结果在面板内存中保留 30 分钟，单节点下载测速需手动启动，每次约消耗 10 MB 流量。
 
-在「出口体检 → 去程路由」可从网关直连追踪节点（结果缓存 5 分钟），也可在「实时总览」输入公网 IP 或域名。追踪绕过本机代理，不含回程。骨干标签按 IP 和 ASN 推测，不能证明线路等级。默认向 NextTrace API 查询沿途 IP 的归属地，可勾选跳过或在服务不可用时自动降级。
+在「出口体检 → 去程路由」可从网关直连追踪节点（结果缓存 5 分钟），也可在「实时总览」输入公网 IP 或域名。追踪绕过本机代理，不含回程，支持一键导出横/竖双版高清分享图（纯本地离线渲染）。骨干标签按 IP 和 ASN 推测，不能证明线路等级。默认向 NextTrace API 查询沿途 IP 的归属地，可勾选跳过或在服务不可用时自动降级。
 
 - **Tailscale 无公网接入**。在「系统设置」为原生网关填写 Auth Key 和家庭网段，预演发布后在控制台批准路由。需要 sing-box 1.12+ 和 `with_tailscale`，出口节点默认关闭。可选填 Headscale 控制地址。
 - **规则集冷启动**。在网关持久卷的 `/var/lib/policygate-gateway/rulesets/` 放入与规则集标签同名的二进制文件（如 `geosite-cn.srs`），刷新内核探测并发布。1.14+ 可通过 `initial_path` 先加载本地种子，再在线更新。
+- **[策略组图标](docs/EXTERNAL-SUBSCRIPTIONS.md#策略组图标surge-icon-url-与-clash-icon)**。在「场景与地区」为 Surge 和 Clash 手动指定图标，或开启默认关闭的 Qure 自动匹配，sing-box 自动忽略。
 - **配置快照**。管理员可在「系统设置」导出 JSON、校验并预览恢复内容。敏感凭据需单独勾选，含密钥的文件请离线保管。恢复保留当前登录口令和订阅令牌，需另行预演发布。网关独立管理的 DNS 重写、缓存和临时加速不随面板迁移。
 - **移动端 PWA**。通过 HTTPS 打开面板并添加到主屏幕，首次在线加载后可在离线时从首页查阅组网排障手册。
 
@@ -17,8 +22,9 @@ PolicyGate 用一份 `policy.yaml` 管理路由、节点和订阅，生成 sing-
 
 三个镜像共用一个 Go 程序 `policygate`。下表大小为默认镜像解压后的近似值，随架构变化。
 
-| 部署模式 | Compose 入口 | 运行方式与权限 | 适用场景与升级体验 |
+| 部署模式 | 安装入口 | 运行方式与权限 | 适用场景与升级体验 |
 | :--- | :--- | :--- | :--- |
+| **Linux 原生二进制 + systemd** | [一键部署与运维](docs/SYSTEMD-INSTALL.md) | Debian / Ubuntu VM 或 LXC，amd64 / arm64。校验 Release 后运行 `sudo bash policygate-systemd.sh install`，默认双服务，支持 AIO。 | 无需 Docker。用 `sudo policygate-manage` 打开菜单，分离模式用 `sudo policygate-manage upgrade --panel-only` 保持网关与 DNS 在线。 |
 | **仅客户端订阅 / 外部面板** | [`docker-compose.yml`](docker-compose.yml) | 仅 `--role=panel`（约 24 MB），通过纯 Go SSH 对接外部 OpenWrt / Linux，或纯 `client_only` 托管订阅。 | 零改动主路由，仅管理多端订阅；或已有外部网关。 |
 | **AIO 单容器** | [`docker-compose.aio.yml`](docker-compose.aio.yml) | `--role=aio`（约 120 MB），单容器双进程（PolicyGate + sing-box 1.14.9），内置 Go DNS 监听 TCP/UDP `:53`。 | 单机最简体验，进程内控制无需网关令牌；重启容器会短暂中断转发和 DNS。 |
 | **推荐：双容器分离部署（stack）** | [`docker-compose.stack.yml`](docker-compose.stack.yml) | 默认仅启动 `gateway`（内置 `:53` DNS + TProxy）与 `panel`（约 24 MB，`cap_drop: [ALL]`），UDS + 令牌通信；外接 AdGuard Home（`--profile agh`）与 `conn-agent`（`--profile conn-agent`）按需开启。 | 生产推荐；支持 `pbr_return` 与 `side_router`，**单独升级 `panel` 期间全屋转发与 DNS 零中断**。 |
@@ -89,6 +95,10 @@ curl -fsS 'http://127.0.0.1:8080/health?ready=1'
 在「系统设置 → 主动异常通知」中启用 Telegram、飞书、Bark 或通用 Webhook，保存后发送测试通知。Telegram 和通用 Webhook 可复用订阅代理。相同对象的同类异常默认冷却 30 分钟，近期推送记录最多保留 100 条，面板重启后清空。凭据单独存放在 `SECRETS_DIR/notifications.json`。编辑时留空保留原值，清空必填密钥会停用该渠道。
 
 在「节点与订阅 → 自建节点」添加 VPS 监控，再为可手动选择的策略组创建护航规则。默认在用量达到 80% 时预警，达到 90% 时降级，回落至 20% 或以下时恢复。巡检间隔为 5 分钟，试运行只读取缓存和网关状态。用量过期时先刷新监控。手动恢复后若用量仍高，下次巡检会再次降级。若要停止护航并保留原出口，请先停用规则再恢复。
+
+### 哪吒探针流量监控
+
+商家没有提供 API 的 VPS，可以用哪吒 v2 面板的周期流量数据。先在哪吒为服务器添加周期流量告警规则，再在 VPS 监控里选择「哪吒探针」，填写面板域名和服务器 ID；面板公开时不需要 API Token。同一服务器有多条规则时，取额度最大的一条。统计的是网卡流量，可能与商家账单略有出入。
 
 ### 阿里云 CDT 流量监控与熔断
 
