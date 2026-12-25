@@ -1,14 +1,26 @@
 export type RegionGroupType = "fallback" | "urltest" | "selector";
 
+export interface SplitGroupIcon {
+  surge?: string;
+  clash?: string;
+}
+
+export type GroupIconValue = string | SplitGroupIcon;
+export type GroupIconPreset = "" | "qure" | "clash-verge";
+export type GroupIconSurgeMode = "" | "image" | "native";
+
 export interface GroupIconsConfig {
   auto_match?: boolean;
-  preset?: "" | "qure";
+  clash_b1_icons?: boolean;
+  preset?: GroupIconPreset;
   base_url?: string;
-  system_overrides?: Record<string, string>;
+  surge_mode?: GroupIconSurgeMode;
+  emoji_base_url?: string;
+  system_overrides?: Record<string, GroupIconValue>;
 }
 
 export interface RegionConfig {
-  icon?: string;
+  icon?: GroupIconValue;
   name: string;
   filter: string;
   prefer?: string;
@@ -16,9 +28,10 @@ export interface RegionConfig {
 }
 
 export interface SceneConfig {
-  icon?: string;
+  icon?: GroupIconValue;
   name: string;
   note?: string;
+  type?: RegionGroupType;
   options: string[];
 }
 
@@ -154,6 +167,14 @@ export interface DownloadDetourOptions {
   nodes: string[];
 }
 
+export interface GroupRenameSummary {
+  kind: "scene" | "region";
+  old_name: string;
+  new_name: string;
+  total_refs: number;
+  updated_refs: Record<string, number>;
+}
+
 export interface PolicyResponse {
   policy: PolicyDocument;
   raw_yaml: string;
@@ -175,6 +196,7 @@ export interface PolicyResponse {
   conflicts: ConflictFinding[];
   route_meta: RouteMeta[];
   quick_add?: Record<string, unknown>;
+  rename?: GroupRenameSummary;
 }
 
 export interface ClientRouteResolution {
@@ -715,6 +737,7 @@ export interface FeatureFlags {
   embedded_gateway?: boolean;
   iptv_enabled: boolean;
   unifi_configured: boolean;
+  ikuai_configured?: boolean;
   conn_agents_configured: boolean;
   conn_agents_count?: number;
   agh_configured: boolean;
@@ -1109,7 +1132,7 @@ export interface TrafficClientRow {
   container_name: string;
   display_name: string;
   device_name: string;
-  device_source: "container" | "manual" | "unifi" | "wireguard" | "ip";
+  device_source: "container" | "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
   upload_bytes: number;
   download_bytes: number;
   total_bytes: number;
@@ -1271,11 +1294,13 @@ export interface QuotaForecastResponse {
 export interface TrafficDeviceItem {
   ip: string;
   display_name: string;
-  source: "manual" | "unifi" | "wireguard" | "ip";
+  source: "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
   manual_alias: string;
   manual_note: string;
   unifi_name: string;
   unifi_hostname: string;
+  ikuai_name?: string;
+  ikuai_hostname?: string;
   mac: string;
   wg_name: string;
 }
@@ -1286,9 +1311,22 @@ export interface TrafficDevicesResponse {
   unifi_synced_at: string | null;
   unifi_count: number;
   unifi_last_error: string | null;
+  ikuai_configured?: boolean;
+  ikuai_synced_at?: string | null;
+  ikuai_count?: number;
+  ikuai_last_error?: string | null;
 }
 
 export interface UniFiSyncResponse {
+  ok: boolean;
+  configured: boolean;
+  cached?: boolean;
+  synced_count: number;
+  updated_at: string | null;
+  error: string | null;
+}
+
+export interface IkuaiSyncResponse {
   ok: boolean;
   configured: boolean;
   cached?: boolean;
@@ -1745,6 +1783,24 @@ export interface UniFiSettingsResponse {
 }
 
 export interface UniFiTestResponse {
+  ok: boolean;
+  device_count: number;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface IkuaiSettingsResponse {
+  configured: boolean;
+  url: string;
+  username: string;
+  verify_ssl: boolean;
+  has_password: boolean;
+  synced_count: number;
+  synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface IkuaiTestResponse {
   ok: boolean;
   device_count: number;
   latency_ms: number;

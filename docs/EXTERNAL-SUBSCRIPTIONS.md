@@ -41,7 +41,7 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 
 在「节点与订阅 → 自建节点」中新增或编辑**落地节点**，从「前置中转」选择已启用的手动节点、已同步的订阅节点、地区组或场景组。例如，给 `US-Resi` 选择 `HK-CN2` 后，连接顺序为客户端 → HK-CN2 → US-Resi → 目标服务。也可以选择「🇭🇰 香港」，由该组决定中转节点。选择「不使用中转」可清除设置。
 
-- **防环检查**。保存与预演会检查完整分组关系，保留原有成员。中转组直接或通过子组包含落地节点时，请改选其他中转或调整地区过滤词。下拉列表会隐藏包含全部启用节点的「♻️ 自动选择」「🐸 手动选择」以及直接或间接引用它们的场景组。系统保留项、自身、空组和失效目标均不可用。
+- **防环检查**。保存与预演会检查完整分组关系，保留原有成员。中转组直接或通过子组包含落地节点时，请改选其他中转或调整地区过滤词。下拉列表会隐藏包含全部启用节点的「自动选择」「手动选择」以及直接或间接引用它们的场景组。系统保留项、自身、空组和失效目标均不可用。
 - **引用保护**。删除、停用或重命名中转节点前，先修改引用它的落地节点。订阅中转按合并后的名称引用，若同步后该名称消失，列表会显示「中转不可用」。发布前可修改中转，也可先停用自建落地节点，保留原配置。
 - **外部订阅**。订阅内的同源引用会随前缀和重名编号更新，依赖被过滤节点的落地节点也会被剔除。导入时会清除 `DIRECT`、`REJECT` 等内置中转并保留节点。只读节点的中转缺失或成环时，编译会汇总提示，渲染时跳过这些节点，其他有效节点仍可正常发布。
 - **三端输出**。手动设置和导入的链路统一输出为 sing-box 的 `detour`、Mihomo 的 `dialer-proxy` 与 Surge 的 `underlying-proxy`。如果中转节点仅支持部分客户端，例如 TUIC 中转无法用于 Surge，编译会提示并从 Surge 配置中跳过依赖它的落地节点。
@@ -50,23 +50,41 @@ PolicyGate 拉取远端订阅后会自动识别以下三种主流格式，无需
 
 ## 策略组图标（Surge `icon-url` 与 Clash `icon`）
 
-在「场景与地区」展开「策略组图标」可启用 Qure 自动匹配，或点击组名旁的图片按钮单独设置。保存只更新草稿，预演并发布后订阅才会更新。默认不加载外部图标，sing-box 始终忽略图标配置。
+在「场景与地区」展开「策略组图标」可选择图标包自动匹配（`Qure Color` 彩色 PNG 或 `Clash Verge` 极简 SVG），或点击组名旁的图标按钮在 4 个分组（通用图标 / Emoji / Surge 原生 / 自定义与分端）中单独设置。保存只更新草稿，预演并发布后订阅才会更新。关闭自动匹配保证未手动设图标的策略组列表零外链请求；手动预设、Emoji 桥接及打开弹窗浏览缩略图仍按需加载对应图床。sing-box 始终忽略图标配置。
 
 `policy.yaml` 的可选配置示例（合并到现有策略中）：
 
 ```yaml
 group_icons:
   auto_match: true
-  preset: qure
-  base_url: https://cdn.jsdelivr.net/gh/Koolson/Qure@master/IconSet/Color
+  preset: clash-verge               # "" | "qure"（默认）| "clash-verge"
+  surge_mode: native                # ""（智能默认）| "image" | "native"
+  base_url: https://fastly.jsdelivr.net/gh/clash-verge-rev/clash-verge-rev.github.io@main/docs/assets/icons
+  emoji_base_url: ""                # 留空自动；填镜像前缀则强制 Clash 端 EMOJI:: 走 Twemoji
+  clash_b1_icons: false             # 兼容选项：仅将直接填写的顶层 B1:: 映射为 Icons8 PNG
   system_overrides:
-    "♻️ 自动选择": "https://cdn.example.test/auto.png?v=1"
+    "♻️ 自动选择": "preset:auto"
     "🍃 延迟辅助": "none"
+    "GLOBAL":
+      surge: "SF::globe"
+      clash: "preset:global"
 ```
 
-- 在 `scenes[]` 或 `regions.list[]` 条目中加上 `icon: "https://cdn.example.test/custom.png"` 即可手动指定。优先级依次为单组 `icon`、按完整组名设置的 `system_overrides`、Qure 匹配。留空或省略会继承下一层，`"none"` 会禁用该组图标。关闭 `auto_match` 后手动地址仍生效。
-- `preset` 可省略，目前只支持 `qure`。默认从 GitHub Raw 的 Qure Color 目录加载，也可选 jsDelivr 镜像或填写自建目录前缀。前缀最长 440 字节，不能带查询参数，图标地址不经过 `settings.gh_proxy`。
-- 地址须为 HTTP(S)，最长 512 字节。为防止注入，禁止凭据、片段、空白、控制字符、逗号、引号和竖线等。无效地址会在保存和编译时被拒绝。预览与客户端会直接请求图床，请选择可信来源。预览加载失败时显示本地占位符，不影响保存。
+- **106 项通用内置预设（`preset:<id>`）**：在 `scenes[]`、`regions.list[]` 或 `system_overrides` 中配置如 `icon: "preset:youtube"` / `"preset:jp"`，可自动双端分发——Clash 侧输出当前所选图标包（`qure` PNG 或 `clash-verge` SVG，Clash Verge 未覆盖项自动回退至 Fastly jsDelivr 上的 Qure PNG，不混拼自定义前缀）；Surge 侧按 `surge_mode` 输出原生内置 `B1::`/`EMOJI::`（0 外链）或光栅 Qure PNG（当 `preset: clash-verge` 且 `surge_mode: image` 时自动使用 Qure PNG 保护 Surge iOS 兼容性）。
+- **Emoji 双端确定性桥接（`EMOJI::<表情>`）**：Surge 原样输出 `EMOJI::`；Clash 侧规则区分标量与分端：
+  - **顶层标量 `EMOJI::`**：未显式配置 `emoji_base_url` 且开启 `auto_match: true` 时，词表命中的常见国旗/场景表情优先随当前图标包（`qure` / `clash-verge`）输出，未命中表情回退为默认 `Twemoji` 72×72 PNG（`jdecked/twemoji@v17.0.3`）；一旦显式填写 `emoji_base_url`，则强制走所填 Twemoji 镜像。
+  - **分端 `{ clash: "EMOJI::..." }`**：无论是否开启 `auto_match`，均固定桥接为 Twemoji PNG（优先使用 `emoji_base_url`，未配置时使用默认 Twemoji 镜像）。
+- **可选分端覆写（`{ surge, clash }`）**：当需要为两套客户端分别定制时，可在 `icon` 或 `system_overrides` 写入对象形式（例如 `{ surge: "SF::sparkles", clash: "preset:ai" }`）。任一侧留空将继续继承系统覆写或全局自动匹配；设为 `"none"` 表示仅禁用该端；`clash` 侧明确拒绝 Surge 专有的 `SF::` 与 `B1::` 语法（HTTP 422）。
+- **Surge 原生图标库与显式在线搜索**：面板「通用图标」与「Emoji」均纯本地瞬时检索；「Surge 原生」内置 96 项本地精选 `B1::` 图标与 `SF::` 输入区，输入关键词仅在本地筛选，**仅在用户主动点击「在线搜索」按钮时**才会向 `search.icons8.com` 发起扩展检索。
+- **5 个内置系统策略组**（`🐸 手动选择`、`♻️ 自动选择`、`🍃 延迟辅助`、`GLOBAL`、`🎯 全球直连`）保留原有名称；未启用 `auto_match` 且未手动覆写时保持 0 外链，优先级依次为单组 `icon`、`system_overrides`、全局自动匹配。
+- **校验与安全边界**：`base_url` 与 `emoji_base_url` 最长 440 字节、禁止查询参数，图标地址不经过 `settings.gh_proxy`；自定义外链须为 HTTP(S) 且最长 512 字节，禁止凭据、片段、空白、控制字符、逗号、引号和竖线等；`preset:<id>` 须在 106 项内置清单内；非法值在保存、重命名与编译时均会被拒绝（HTTP 422 且不回显用户输入）。预览图加载受限会自动降级为本地 Emoji 或徽章，不影响保存。
+
+## 场景组策略类型、自建节点直选与策略组级联重命名
+
+- **场景组策略类型（`scenes[].type`）**：支持 `selector`（默认，省略字段）、`urltest`（自动测速）与 `fallback`（故障转移），可在「场景与地区」卡片右上角 `⋯` 菜单中切换；卡片上的「N 条规则」徽章支持一键跳转「路由规则工作台」并自动按该目标组筛选。
+- **场景组直选已启用自建节点**：在「管理候选出口」弹窗与新建场景下拉框中，可将已启用的自建节点（不含外部订阅节点）直接选入单个场景的候选出口，无需额外创建仅含单节点的地区组；编译器与后端自动拦截重名遮蔽（含新建与重命名策略组）、跨层中转循环依赖，并同步提供三端兼容裁剪与防误删/防误停用保护。
+- **地区组卡片与匹配规则入口**：「地区组 (Regions)」与「场景组 (Scenes)」统一采用等高无描边大图标卡片；匹配正则与优先关键词收纳在地区组卡片右上角 `⋯` 菜单的「管理匹配规则」弹窗内（同时提供三段策略类型切换与重命名），点击 `+N` 或节点数徽章可在悬浮面板中查看全部命中节点。
+- **策略组级联重命名（`POST /api/policy/rename-group`）**：支持在卡片标题或 `⋯` 菜单中重命名场景组/地区组（可选一键去除前缀 Emoji 并迁移为 `EMOJI::` 图标），自动事务化同步 `policy.yaml`（场景候选、分流规则、设备分流、高级 DNS/路由/HTTP 客户端、图标覆写与 `final`）、`nodes.json` 中转、`device_boosts.json`、`singbox-overlay.json`（含 `route/dns` 规则与 `rule_set[].download_detour`）以及 `client-overlay.json` 关联引用；失败时自动回滚，完成后仍需预演并发布生效。
 
 ---
 

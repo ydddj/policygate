@@ -21,6 +21,7 @@ const (
 	direct = "🎯 全球直连"
 	manual = "🐸 手动选择"
 	auto   = "♻️ 自动选择"
+	helper = "🍃 延迟辅助"
 )
 
 var fields = []string{"domain", "domain_suffix", "domain_keyword"}
@@ -118,24 +119,37 @@ func ValidateGroupIcons(p api.M) error {
 			return fmt.Errorf("group_icons.auto_match 必须是布尔值")
 		}
 	}
-	if v, exists := cfg["preset"]; exists && v != "" && v != render.GroupIconPresetQure {
-		return fmt.Errorf("group_icons.preset 仅支持 qure 或空字符串")
+	if v, exists := cfg["clash_b1_icons"]; exists {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("group_icons.clash_b1_icons 必须是布尔值")
+		}
+	}
+	if v, exists := cfg["preset"]; exists {
+		if s, ok := v.(string); !ok || !render.ValidateGroupIconPreset(s) {
+			return fmt.Errorf("group_icons.preset 仅支持 qure、clash-verge 或空字符串")
+		}
+	}
+	if v, exists := cfg["surge_mode"]; exists {
+		if s, ok := v.(string); !ok || !render.ValidateGroupIconSurgeMode(s) {
+			return fmt.Errorf("group_icons.surge_mode 仅支持 image、native 或空字符串")
+		}
 	}
 	if v, exists := cfg["base_url"]; exists {
 		if s, ok := v.(string); !ok || s != "" && !render.ValidateGroupIconBaseURL(s) {
 			return fmt.Errorf("group_icons.base_url 无效，请使用不含查询参数的 HTTP(S) 前缀")
 		}
 	}
-	valid := func(v any) bool {
-		s, ok := v.(string)
-		return ok && render.ValidateGroupIconValue(s)
+	if v, exists := cfg["emoji_base_url"]; exists {
+		if s, ok := v.(string); !ok || s != "" && !render.ValidateGroupIconBaseURL(s) {
+			return fmt.Errorf("group_icons.emoji_base_url 无效，请使用不含查询参数的 HTTP(S) 前缀")
+		}
 	}
 	if v, exists := cfg["system_overrides"]; exists {
 		if api.Obj(v) == nil {
 			return fmt.Errorf("group_icons.system_overrides 必须是映射对象")
 		}
 		for name, icon := range api.Obj(v) {
-			if strings.TrimSpace(name) == "" || !valid(icon) {
+			if strings.TrimSpace(name) == "" || !render.ValidateGroupIconSpec(icon) {
 				return fmt.Errorf("group_icons.system_overrides 组名或图标无效")
 			}
 		}
@@ -148,20 +162,48 @@ func ValidateGroupIcons(p api.M) error {
 		{"scenes", api.Arr(p["scenes"])},
 	} {
 		for i, item := range list.items {
-			if icon, exists := api.Obj(item)["icon"]; exists && !valid(icon) {
-				return fmt.Errorf("%s[%d].icon 无效，请使用 HTTP(S) 地址、none 或空字符串", list.path, i)
+			if icon, exists := api.Obj(item)["icon"]; exists && !render.ValidateGroupIconSpec(icon) {
+				return fmt.Errorf("%s[%d].icon 无效，请使用 HTTP(S) 地址、内置预设（preset:<id>）、Surge 内置图标（B1:: / EMOJI:: / SF::）、分端对象（{ surge, clash }）、none 或空字符串", list.path, i)
 			}
 		}
 	}
 	return nil
 }
 
-func normalizedIcon(value any) string {
-	icon, _ := value.(string)
-	if strings.EqualFold(icon, render.GroupIconNone) {
+func normalizedIconString(raw string) string {
+	if strings.EqualFold(raw, render.GroupIconNone) {
 		return render.GroupIconNone
 	}
-	return icon
+	return raw
+}
+
+func normalizedIcon(value any) any {
+	switch v := value.(type) {
+	case string:
+		normed := normalizedIconString(v)
+		if normed == "" {
+			return nil
+		}
+		return normed
+	case api.M:
+		if v == nil {
+			return nil
+		}
+		out := api.M{}
+		for _, key := range []string{"surge", "clash"} {
+			if raw, ok := v[key].(string); ok {
+				if normed := normalizedIconString(raw); normed != "" {
+					out[key] = normed
+				}
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func compiledIcons(cfg api.M) api.M {
@@ -169,15 +211,20 @@ func compiledIcons(cfg api.M) api.M {
 	if cfg["auto_match"] == true {
 		out["auto_match"] = true
 	}
-	for _, key := range []string{"preset", "base_url"} {
+	if cfg["clash_b1_icons"] == true {
+		out["clash_b1_icons"] = true
+	}
+	for _, key := range []string{"preset", "base_url", "surge_mode", "emoji_base_url"} {
 		if value := api.S(cfg, key); value != "" {
 			out[key] = value
 		}
 	}
 	overrides := api.M{}
 	for name, value := range api.Obj(cfg["system_overrides"]) {
-		if icon := normalizedIcon(value); icon != "" {
-			overrides[name] = icon
+		if render.ValidateGroupIconSpec(value) {
+			if icon := normalizedIcon(value); icon != nil {
+				overrides[name] = icon
+			}
 		}
 	}
 	if len(overrides) != 0 {
@@ -200,8 +247,10 @@ func (c *Result) probe(m api.M, t string) api.M {
 		}
 	}
 	g := api.M{"id": api.S(m, "name"), "type": t}
-	if icon := normalizedIcon(m["icon"]); icon != "" && render.ValidateGroupIconValue(icon) {
-		g["icon"] = icon
+	if raw, exists := m["icon"]; exists && render.ValidateGroupIconSpec(raw) {
+		if icon := normalizedIcon(raw); icon != nil {
+			g["icon"] = icon
+		}
 	}
 	if t != "selector" && m["url"] != nil && m["url"] != "" {
 		v, _ := m["url"].(string)
@@ -250,12 +299,30 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 	known := map[string]bool{direct: true, "REJECT": true, auto: true, manual: true}
 	region := map[string]bool{auto: true, manual: true}
 	used := map[string]bool{}
+	enabledManual := map[string]bool{}
+	if snapshot != nil {
+		for _, n := range snapshot.Nodes {
+			tag := api.S(n, "tag")
+			if tag != "" && !snapshot.Subscribed[tag] {
+				enabledManual[tag] = true
+			}
+		}
+	}
 	for _, v := range slices.Concat(rs, ss) {
 		n := api.S(api.Obj(v), "name")
 		if n == "" || known[n] {
 			c.bad("名称为空或重名：%s", n)
+		} else if enabledManual[n] {
+			c.bad("策略组「%s」与已启用自建节点重名，请更换名称以避免遮蔽", n)
 		}
 		known[n] = true
+	}
+	// 已启用的自建节点（不含外部订阅节点）可直接作为场景组候选出口，排除系统保留项、非法符号与现有分组重名。
+	manualNodes := map[string]bool{}
+	for tag := range enabledManual {
+		if !known[tag] && render.NodeDetourTarget(tag) {
+			manualNodes[tag] = true
+		}
 	}
 	regions, groups, rules := []api.M{}, []api.M{}, []api.M{}
 	for _, v := range rs {
@@ -292,7 +359,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		opts := []string{}
 		for _, o := range c.list(m, "options", true) {
 			s := norm(api.Str(o))
-			if !known[s] {
+			if !known[s] && !manualNodes[s] {
 				c.bad("场景 %s 的选项 %s 不存在", n, s)
 			}
 			used[s] = true
@@ -455,7 +522,7 @@ func compile(p api.M, snapshot *nodeparser.Inventory) Result {
 		}
 	}
 	if d != "" && norm(d) != direct {
-		valid, single := known[d] || d == "GLOBAL" || d == "🍃 延迟辅助", false
+		valid, single := known[d] || d == "GLOBAL" || d == helper, false
 		if snapshot != nil {
 			valid, single = c.downloadOptions.DownloadTarget(d)
 		}

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { api, subscribeAuthChanges, type AuthStatus } from "./api/client";
 import { guideDnsProvider } from "./utils/networkingGuideData";
+import { BrandLogo } from "./components/BrandLogo";
 import { NetworkingGuideModal, type GuideTabId } from "./components/NetworkingGuideModal";
 import { SetupWizard } from "./components/SetupWizard";
 import { ToastProvider } from "./components/ToastProvider";
@@ -134,7 +135,7 @@ export function App() {
         }
       }}>
         <div>
-          <h1 className="flex gap-2 items-center font-semibold text-xl"><Shield size={22} /> PolicyGate</h1>
+          <h1 className="flex gap-2 items-center font-semibold text-xl"><BrandLogo size={26} /> PolicyGate</h1>
           <p className="text-xs mt-1" style={{ color: "var(--text-muted)" }}>统一网关控制与策略中心</p>
         </div>
         <input type="text" name="username" value="admin" readOnly autoComplete="username" tabIndex={-1} aria-hidden="true" className="sr-only" />
@@ -831,6 +832,10 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
                     onRetryPolicySync={() => void refreshPolicyAndStatus({ includeNodes: true })}
                     runPolicyMutation={runPolicyMutation}
                     initialDomain={route.domain}
+                    targetFilter={route.rulesTarget}
+                    onClearTargetFilter={() =>
+                      navigate({ tab: "rules", domain: route.domain }, { replace: true })
+                    }
                     viewMode={route.rulesView}
                     onViewModeChange={(nextView) =>
                       navigate({ tab: "rules", rulesView: nextView === "visual" ? undefined : nextView })
@@ -845,6 +850,7 @@ function Panel({ onLogout, onLogoutAll }: { onLogout?: () => void; onLogoutAll?:
                     onRefreshNodes={refreshNodesPreviewOnly}
                     policyBusy={policyBusy || draftStale}
                     runPolicyMutation={runPolicyMutation}
+                    onViewGroupRules={(groupName) => navigate({ tab: "rules", rulesTarget: groupName })}
                   />
                 )}
                 {tab === "nodes" && nodesData && (

@@ -3,9 +3,11 @@ package compiler
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -167,6 +169,80 @@ func marshalPolicy(p api.M) ([]byte, error) {
 	return yaml.Marshal(&root)
 }
 
+func appendYAMLComment(head, addition string) string {
+	addition = strings.TrimSpace(addition)
+	if addition == "" {
+		return head
+	}
+	if head == "" {
+		return addition
+	}
+	return head + "\n" + addition
+}
+
+// sanitizeFlowCollectionComments migrates trailing line comments off flow-style
+// mappings/sequences onto their parent key's head comment before clearing FlowStyle.
+// Otherwise yaml.v3 drops or misattaches the comment onto the next sibling node when
+// store.CanonicalYAML converts the tree to block style, which can corrupt following YAML.
+func sanitizeFlowCollectionComments(root *yaml.Node) bool {
+	changed := false
+	var walk func(*yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				k, v := n.Content[i], n.Content[i+1]
+				if (v.Kind == yaml.MappingNode || v.Kind == yaml.SequenceNode) &&
+					v.Style&yaml.FlowStyle != 0 && v.LineComment != "" {
+					k.HeadComment = appendYAMLComment(k.HeadComment, v.LineComment)
+					v.LineComment = ""
+					v.Style &^= yaml.FlowStyle
+					changed = true
+				}
+				walk(v)
+			}
+			return
+		}
+		if n.Kind == yaml.SequenceNode {
+			for _, child := range n.Content {
+				if (child.Kind == yaml.MappingNode || child.Kind == yaml.SequenceNode) &&
+					child.Style&yaml.FlowStyle != 0 && child.LineComment != "" {
+					child.HeadComment = appendYAMLComment(child.HeadComment, child.LineComment)
+					child.LineComment = ""
+					child.Style &^= yaml.FlowStyle
+					changed = true
+				}
+				walk(child)
+			}
+			return
+		}
+		for _, child := range n.Content {
+			walk(child)
+		}
+	}
+	walk(root)
+	return changed
+}
+
+// canonicalizeAndVerifyPolicy converts raw YAML through store.CanonicalYAML and
+// verifies the exact output bytes parse back cleanly as a single YAML mapping.
+func canonicalizeAndVerifyPolicy(raw []byte) ([]byte, error) {
+	canonical, err := store.CanonicalYAML(raw)
+	if err != nil {
+		return nil, err
+	}
+	var verifyDoc yaml.Node
+	var verifyMap api.M
+	dec := yaml.NewDecoder(bytes.NewReader(canonical))
+	if dec.Decode(&verifyDoc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
+		verifyDoc.Decode(&verifyMap) != nil || verifyMap == nil {
+		return nil, errors.New("canonical YAML round-trip verification failed")
+	}
+	return canonical, nil
+}
+
 // Edit only icon fields in the YAML tree so a raw draft keeps comments,
 // ordering and quoting. Leave anchors and merged mappings intact: deleting
 // an explicit false or empty value there could expose an inherited URL.
@@ -197,10 +273,28 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 			case path == "group" && key == "icon", path == "group_icons.system_overrides":
 				if value.Kind == yaml.ScalarNode {
 					remove = value.Value == ""
-					if normalized := normalizedIcon(value.Value); normalized != value.Value {
+					if normalized := normalizedIconString(value.Value); normalized != value.Value {
 						value.Value = normalized
 						changed = true
 					}
+				} else if value.Kind == yaml.MappingNode && value.Anchor == "" &&
+					!slices.ContainsFunc(value.Content, func(c *yaml.Node) bool { return c.Tag == "!!merge" }) {
+					for j := len(value.Content) - 2; j >= 0; j -= 2 {
+						sk, sv := value.Content[j], value.Content[j+1]
+						if sk.Anchor != "" || sv.Anchor != "" {
+							continue
+						}
+						if (sk.Value == "surge" || sk.Value == "clash") && sv.Kind == yaml.ScalarNode {
+							if sv.Value == "" {
+								value.Content = slices.Delete(value.Content, j, j+2)
+								changed = true
+							} else if normalized := normalizedIconString(sv.Value); normalized != sv.Value {
+								sv.Value = normalized
+								changed = true
+							}
+						}
+					}
+					remove = len(value.Content) == 0
 				}
 			case path == "" && (key == "scenes" || key == "regions" || key == "group_icons"):
 				clean(value, key)
@@ -211,8 +305,8 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 				clean(value, "group_icons.system_overrides")
 				remove = value.Kind == yaml.MappingNode && len(value.Content) == 0
 			case path == "group_icons" && value.Kind == yaml.ScalarNode:
-				remove = (key == "preset" || key == "base_url") && value.Value == "" ||
-					key == "auto_match" && strings.EqualFold(value.Value, "false")
+				remove = (key == "preset" || key == "base_url" || key == "surge_mode" || key == "emoji_base_url") && value.Value == "" ||
+					(key == "auto_match" || key == "clash_b1_icons") && value.Tag == "!!bool" && strings.EqualFold(value.Value, "false")
 			}
 			if remove {
 				n.Content = slices.Delete(n.Content, i, i+2)
@@ -221,6 +315,9 @@ func normalizeDraftIcons(root *yaml.Node) bool {
 		}
 	}
 	clean(root, "")
+	if sanitizeFlowCollectionComments(root) {
+		changed = true
+	}
 	return changed
 }
 
@@ -231,9 +328,14 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 	api.Bind(m, "POST /api/policy/test-domain", func(r *http.Request, b api.M) (api.M, *api.Failure) {
 		return TestDomain(s, idx, api.S(b, "query"))
 	})
-	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add"} {
+	for _, route := range []string{"GET /api/policy", "PUT /api/policy", "POST /api/policy/reset-draft", "POST /api/policy/quick-add", "POST /api/policy/rename-group"} {
 		api.Bind(m, route, func(r *http.Request, b api.M) (api.M, *api.Failure) {
 			if r.Method != "GET" {
+				if strings.HasSuffix(route, "rename-group") {
+					// 与 backup 包保持全仓统一锁序：ConfigWrite -> Draft -> Nodes。
+					s.ConfigWrite.Lock()
+					defer s.ConfigWrite.Unlock()
+				}
 				s.Draft.Lock()
 				defer s.Draft.Unlock()
 			}
@@ -244,51 +346,65 @@ func Register(m *http.ServeMux, s *api.State, idx *rulesets.Service, draftChange
 			s.Live.RUnlock()
 			res := api.M{}
 			if r.Method != "GET" {
-				var raw []byte
-				var e error
-				switch {
-				case r.Method == "PUT":
-					if v, ok := b["raw_yaml"].(string); ok {
-						raw = []byte(v)
-					} else if api.Obj(b["policy"]) != nil {
-						raw, e = marshalPolicy(api.Obj(b["policy"]))
-					} else {
-						return api.Bad("请提供 policy 或 raw_yaml")
-					}
-				case strings.HasSuffix(route, "reset-draft"):
-					if err != nil {
-						return api.Bad("尚无已发布版本，无法重置草稿")
-					}
-					raw = live
-				default:
-					p, _, err := s.Policy()
-					if err != nil || p == nil {
-						return api.Bad("草稿无效")
-					}
-					q, fail := quick(p, b)
+				if strings.HasSuffix(route, "rename-group") {
+					summary, fail := executeRenameGroup(s, b)
 					if fail != nil {
 						return nil, fail
 					}
-					res["quick_add"] = q
-					raw, e = marshalPolicy(p)
-				}
-				var doc yaml.Node
-				var valid api.M
-				dec := yaml.NewDecoder(bytes.NewReader(raw))
-				if e != nil || dec.Decode(&doc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
-					doc.Decode(&valid) != nil || valid == nil {
-					return api.Bad("YAML 解析或写入失败")
-				}
-				if r.Method == "PUT" {
-					if err := ValidateGroupIcons(valid); err != nil {
-						return api.Fail(http.StatusUnprocessableEntity, err.Error())
+					res["rename"] = summary
+				} else {
+					var raw []byte
+					var e error
+					switch {
+					case r.Method == "PUT":
+						if v, ok := b["raw_yaml"].(string); ok {
+							raw = []byte(v)
+						} else if api.Obj(b["policy"]) != nil {
+							raw, e = marshalPolicy(api.Obj(b["policy"]))
+						} else {
+							return api.Bad("请提供 policy 或 raw_yaml")
+						}
+					case strings.HasSuffix(route, "reset-draft"):
+						if err != nil {
+							return api.Bad("尚无已发布版本，无法重置草稿")
+						}
+						raw = live
+					default:
+						p, _, err := s.Policy()
+						if err != nil || p == nil {
+							return api.Bad("草稿无效")
+						}
+						q, fail := quick(p, b)
+						if fail != nil {
+							return nil, fail
+						}
+						res["quick_add"] = q
+						raw, e = marshalPolicy(p)
 					}
-					if normalizeDraftIcons(doc.Content[0]) {
+					var doc yaml.Node
+					var valid api.M
+					dec := yaml.NewDecoder(bytes.NewReader(raw))
+					if e != nil || dec.Decode(&doc) != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
+						doc.Decode(&valid) != nil || valid == nil {
+						return api.Bad("YAML 解析或写入失败")
+					}
+					if r.Method == "PUT" {
+						if err := ValidateGroupIcons(valid); err != nil {
+							return api.Fail(http.StatusUnprocessableEntity, err.Error())
+						}
+						if normalizeDraftIcons(doc.Content[0]) {
+							raw, e = yaml.Marshal(&doc)
+						}
+					} else if sanitizeFlowCollectionComments(doc.Content[0]) {
 						raw, e = yaml.Marshal(&doc)
 					}
-				}
-				if e != nil || s.WritePolicy(raw) != nil {
-					return api.Bad("YAML 解析或写入失败")
+					var canonical []byte
+					if e == nil {
+						canonical, e = canonicalizeAndVerifyPolicy(raw)
+					}
+					if e != nil || store.AtomicWrite(filepath.Join(s.DataDir, "policy.yaml"), canonical) != nil {
+						return api.Bad("YAML 解析或写入失败")
+					}
 				}
 			}
 			p, raw, e := s.Policy()
@@ -419,12 +535,17 @@ func quick(p, b api.M) (api.M, *api.Failure) {
 }
 
 func resolve(p api.M, t string, nodes []api.M, client string) api.M {
-	regions, scenes := map[string]api.M{}, map[string]api.M{}
+	regions, scenes, nodeByTag := map[string]api.M{}, map[string]api.M{}, map[string]api.M{}
 	for _, x := range api.Arr(api.Obj(p["regions"])["list"]) {
 		regions[api.S(api.Obj(x), "name")] = api.Obj(x)
 	}
 	for _, x := range api.Arr(p["scenes"]) {
 		scenes[api.S(api.Obj(x), "name")] = api.Obj(x)
+	}
+	for _, n := range nodes {
+		if tag := api.S(n, "tag"); tag != "" && nodeByTag[tag] == nil {
+			nodeByTag[tag] = n
+		}
 	}
 	chain := []string{}
 	res := api.M{"status": "ok", "note": ""}
@@ -439,11 +560,24 @@ func resolve(p api.M, t string, nodes []api.M, client string) api.M {
 		}
 		if s := scenes[t]; s != nil {
 			t = ""
-			for _, o := range api.Strings(s["options"]) {
-				if regions[o] == nil || len(nodeparser.Match(regions[o], nodes, client)) > 0 {
-					t = o
-					break
+			for _, rawOpt := range api.Strings(s["options"]) {
+				o := norm(rawOpt)
+				if regions[o] != nil {
+					if len(nodeparser.Match(regions[o], nodes, client)) > 0 {
+						t = o
+						break
+					}
+					continue
 				}
+				if scenes[o] == nil && o != direct && o != "REJECT" && o != manual && o != auto {
+					if n := nodeByTag[o]; n != nil && nodeparser.Compat(n)[client] == true {
+						t = o
+						break
+					}
+					continue
+				}
+				t = o
+				break
 			}
 			if t != "" {
 				continue
