@@ -4,6 +4,7 @@ import (
 	"maps"
 	"path"
 	"strings"
+	"unicode"
 )
 
 // SurgeSources returns an independent copy of the default category mappings
@@ -126,6 +127,37 @@ func (g group) hasOption(name string) bool {
 	return false
 }
 
+func appendSurgeExtraSection(lines []string, header string, extra obj, key string) []string {
+	if extra == nil || !extra.has(key) || extra.get(key) == nil {
+		return lines
+	}
+	rawItems, ok := extra.get(key).([]any)
+	if !ok {
+		fail("Surge 附加段落必须是字符串列表")
+	}
+	var valid []string
+	for _, raw := range rawItems {
+		item, ok := raw.(string)
+		if !ok {
+			fail("Surge 附加段落必须是字符串列表")
+		}
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if strings.IndexFunc(item, func(r rune) bool { return unicode.IsControl(r) && r != '\t' }) >= 0 ||
+			(strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")) {
+			fail("Surge 附加段落包含非法格式或控制字符")
+		}
+		valid = append(valid, s)
+	}
+	if len(valid) == 0 {
+		return lines
+	}
+	lines = append(lines, "", "["+header+"]")
+	return append(lines, valid...)
+}
+
 func (j job) surge() string {
 	j.resolve()
 	extra := j.overlay.sub("surge")
@@ -141,18 +173,33 @@ func (j job) surge() string {
 		lines = append(lines, "loglevel = notify", "skip-proxy = 127.0.0.1, localhost", "ipv6 = false")
 	}
 	lines = append(lines, "", "[Proxy]")
+	var proxyLines []string
 	for _, n := range j.nodes {
-		lines = append(lines, surgeProxy(n))
+		proxyLines = append(proxyLines, surgeProxy(n))
 	}
-	lines = append(lines, "COMPATIBLE = direct")
-	lines = append(lines, extra.list("extra_proxies")...)
+	proxyLines = append(proxyLines, "COMPATIBLE = direct")
+	proxyLines = append(proxyLines, extra.list("extra_proxies")...)
 	for _, n := range j.overlay.sub("nodes").objects("surge") {
 		if n.truth("line") {
-			lines = append(lines, n.s("line"))
+			proxyLines = append(proxyLines, n.s("line"))
 		}
 	}
-	lines = append(lines, "", "[Proxy Group]")
 	groups, raw, known := j.clientGroups()
+	rules, _ := j.clientRules(known)
+	iconCfg := j.cfg.sub("group_icons")
+	rawHasIcon := make([]bool, len(raw))
+	rawAutoIcons := make([]string, len(raw))
+	for i, g := range raw {
+		rawHasIcon[i], rawAutoIcons[i] = rawGroupEffectiveIcon(g, iconCfg)
+	}
+	if renameMap := j.buildEmojiStripMap(groups, raw, rawHasIcon, nil); len(renameMap) > 0 {
+		applyClientGroupRenames(renameMap, groups, raw, known, rules, nil, nil, true)
+		for i, pl := range proxyLines {
+			proxyLines[i] = rewriteSurgeProxyUnderlying(pl, renameMap)
+		}
+	}
+	lines = append(lines, proxyLines...)
+	lines = append(lines, "", "[Proxy Group]")
 	for _, g := range groups {
 		line := g.s("name") + " = " + g.s("type") + ", " + strings.Join(g.get("proxies").([]string), ", ")
 		if g.truth("url") {
@@ -168,7 +215,7 @@ func (j job) surge() string {
 		}
 		lines = append(lines, line)
 	}
-	for _, g := range raw {
+	for i, g := range raw {
 		line := g.line
 		if !g.subnet {
 			if (strings.EqualFold(g.typ, "url-test") || strings.EqualFold(g.typ, "fallback")) && !g.hasOption("url") {
@@ -176,26 +223,30 @@ func (j job) surge() string {
 			}
 			line = g.id + " = " + g.typ + ", " + strings.Join(append(g.children, g.options...), ", ")
 		}
-		if !g.hasOption("icon-url") {
-			if icon := resolveGroupIconFor("surge", g.id, g.kind, "", j.cfg.sub("group_icons")); icon != "" {
-				line += ", icon-url=" + icon
-			}
+		if !g.hasOption("icon-url") && rawAutoIcons[i] != "" {
+			line += ", icon-url=" + rawAutoIcons[i]
 		}
 		lines = append(lines, line)
 	}
 	lines = append(lines, "", "[Rule]")
-	rules, _ := j.clientRules(known)
 	lines = append(lines, rules...)
 	if host := extra.sub("host"); host != nil {
 		lines = append(lines, "", "[Host]")
 		section(host)
 	}
+	lines = appendSurgeExtraSection(lines, "URL Rewrite", extra, "url_rewrite")
+	lines = appendSurgeExtraSection(lines, "SSID Setting", extra, "ssid_setting")
 	if mitm := extra.sub("mitm"); mitm != nil {
 		lines = append(lines, "", "[MITM]")
 		section(mitm)
 	}
 	for _, s := range extra.list("wireguard_sections") {
-		lines = append(lines, "", s)
+		s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+		if s == "" {
+			continue
+		}
+		lines = append(lines, "")
+		lines = append(lines, strings.Split(s, "\n")...)
 	}
 	cleanSurge(lines)
 	return strings.Join(lines, "\n") + "\n"

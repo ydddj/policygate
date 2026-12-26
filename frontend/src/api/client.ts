@@ -89,6 +89,7 @@ import type {
   SubscriptionSyncResult,
   SurgeVerifyResponse,
   SystemStatus,
+  SystemUpdateStatusResponse,
   TargetSingBoxVersion,
   TrafficDevicesResponse,
   TrafficLeaksResponse,
@@ -98,6 +99,7 @@ import type {
   UniFiSettingsResponse,
   UniFiSyncResponse,
   UniFiTestResponse,
+  IkuaiAuthMode,
   IkuaiSettingsResponse,
   IkuaiSyncResponse,
   IkuaiTestResponse,
@@ -916,8 +918,11 @@ export const api = {
     }),
   getIkuaiSettings: () => req<IkuaiSettingsResponse>("/api/settings/ikuai"),
   saveIkuaiSettings: (payload: {
+    auth_mode?: IkuaiAuthMode;
     url: string;
-    username: string;
+    api_token?: string;
+    clear_token?: boolean;
+    username?: string;
     password?: string;
     clear_password?: boolean;
     verify_ssl?: boolean;
@@ -931,7 +936,10 @@ export const api = {
       method: "DELETE",
     }),
   testIkuaiSettings: (payload: {
+    auth_mode?: IkuaiAuthMode;
     url?: string;
+    api_token?: string;
+    use_saved_token?: boolean;
     username?: string;
     password?: string;
     use_saved_password?: boolean;
@@ -1053,6 +1061,37 @@ export const api = {
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify({}),
     }),
+
+  // System online update & rollback (admin only)
+  getSystemUpdate: () => req<SystemUpdateStatusResponse>("/api/system/update"),
+
+  checkSystemUpdate: () =>
+    req<SystemUpdateStatusResponse>("/api/system/update/check", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({}),
+    }),
+
+  updateSystemUpdateSettings: (autoUpdate: boolean) =>
+    req<SystemUpdateStatusResponse>("/api/system/update/settings", {
+      method: "PUT",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify({ auto_update: autoUpdate }),
+    }),
+
+  applySystemUpdate: (version?: string) =>
+    req<SystemUpdateStatusResponse>("/api/system/update/apply", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(version ? { version } : {}),
+    }),
+
+  rollbackSystemUpdate: (snapshotId?: string) =>
+    req<SystemUpdateStatusResponse>("/api/system/update/rollback", {
+      method: "POST",
+      headers: REMOTE_ACCESS_CSRF_HEADERS,
+      body: JSON.stringify(snapshotId ? { snapshot_id: snapshotId } : {}),
+    }),
 };
 
 export interface SSEHandlers {
@@ -1065,14 +1104,17 @@ export async function streamPublishSSE(
   endpoint: "/api/publish/preview" | "/api/publish/apply",
   payload: Record<string, unknown>,
   handlers: SSEHandlers
-): Promise<PipelineResult | null> {
+): Promise<PipelineResult> {
   const res = await adminFetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok || !res.body) {
-    throw new Error(`SSE 请求失败：HTTP ${res.status}`);
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  if (!res.body) {
+    throw new ApiError(`SSE 响应体为空：HTTP ${res.status}`, { status: res.status });
   }
 
   const reader = res.body.getReader();
@@ -1112,8 +1154,12 @@ export async function streamPublishSSE(
       idx = buffer.indexOf("\n\n");
     }
   }
+  buffer += decoder.decode();
   if (buffer.trim()) {
     dispatchBlock(buffer);
+  }
+  if (finalResult === null) {
+    throw new Error("SSE 连接已断开，未收到服务端结果");
   }
   return finalResult;
 }

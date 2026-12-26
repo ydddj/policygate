@@ -12,6 +12,7 @@ export type GroupIconSurgeMode = "" | "image" | "native";
 export interface GroupIconsConfig {
   auto_match?: boolean;
   clash_b1_icons?: boolean;
+  strip_emoji?: boolean;
   preset?: GroupIconPreset;
   base_url?: string;
   surge_mode?: GroupIconSurgeMode;
@@ -776,10 +777,13 @@ export interface GatewayNetworkInfo {
 }
 
 export interface PanelStatus {
+  app_version?: string;
   gateway_network?: GatewayNetworkInfo;
   settings_generation?: number;
   embedded_gateway?: boolean;
+  gateway_synced?: boolean;
   gateway_out_of_sync?: boolean;
+  publish_busy?: boolean;
   gateway_sync?: GatewaySync | null;
   dirty: boolean;
   has_live: boolean;
@@ -906,6 +910,9 @@ export interface SubscriptionNodesPreviewResponse {
 export interface RuntimeGroup {
   name: string;
   type: string;
+  policy_type?: string;
+  policy_name?: string;
+  icon?: GroupIconValue;
   category: "scene" | "region" | "utility" | "system";
   now: string;
   all: string[];
@@ -946,6 +953,7 @@ export interface RuntimeOverview {
   gateway_driver?: string;
   deployment_mode?: DeploymentMode;
   gateway_configured?: boolean;
+  group_icons?: GroupIconsConfig;
   groups: RuntimeGroup[];
   proxies: Record<string, RuntimeProxyLeaf>;
   connections_count: number;
@@ -1789,11 +1797,15 @@ export interface UniFiTestResponse {
   error: string | null;
 }
 
+export type IkuaiAuthMode = "token" | "password";
+
 export interface IkuaiSettingsResponse {
   configured: boolean;
+  auth_mode: IkuaiAuthMode;
   url: string;
   username: string;
   verify_ssl: boolean;
+  has_token: boolean;
   has_password: boolean;
   synced_count: number;
   synced_at: string | null;
@@ -1802,6 +1814,7 @@ export interface IkuaiSettingsResponse {
 
 export interface IkuaiTestResponse {
   ok: boolean;
+  auth_mode?: IkuaiAuthMode;
   device_count: number;
   latency_ms: number;
   error: string | null;
@@ -2671,4 +2684,52 @@ export interface DashboardLatencyHistoryResponse {
     node_name: string;
     points: { ts: number; delay_ms: number | null; ok: boolean }[];
   }[];
+}
+
+// ---------------- System Online Update & Rollback ----------------
+
+export interface SystemUpdateReleaseNotes {
+  tag: string;
+  version: string;
+  published_at: string;
+  body: string;
+}
+
+export interface SystemUpdateTask {
+  id: string;
+  action: "upgrade" | "rollback" | "";
+  state: "idle" | "running" | "succeeded" | "failed";
+  target: string;
+  progress: number;
+  message: string;
+  source?: "manual" | "auto" | "";
+  rolled_back?: boolean;
+  error?: string;
+  updated_at?: string;
+}
+
+export interface SystemUpdateBackupSlot {
+  id: string;
+  version: string;
+  created_at: string;
+}
+
+export interface SystemUpdateStatusResponse {
+  current_version: string;
+  arch: string;
+  deployment_kind: "systemd" | "docker";
+  can_self_update: boolean;
+  self_update_reason?: string;
+  docker_upgrade_cmd?: string;
+  latest_version: string;
+  latest_tag: string;
+  has_update: boolean;
+  checked_at: string;
+  check_error?: string;
+  release_notes: SystemUpdateReleaseNotes | null;
+  auto_update: boolean;
+  auto_update_hour: number;
+  skipped_version?: string;
+  task: SystemUpdateTask;
+  previous_backup: SystemUpdateBackupSlot | null;
 }

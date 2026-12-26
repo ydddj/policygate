@@ -34,6 +34,7 @@ import (
 	"policygate/gateway/internal/panel/store"
 	"policygate/gateway/internal/panel/subdelivery"
 	"policygate/gateway/internal/panel/subscriptions"
+	"policygate/gateway/internal/panel/sysupdate"
 	"policygate/gateway/internal/panel/traffic"
 	"policygate/gateway/internal/panel/vps"
 )
@@ -160,6 +161,13 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	alerts.Register(m)
 	snapshots := &backup.Service{State: state, Version: gateway.Version, Begin: pub.BeginRestore, PauseFuses: monitors.PauseFuses, ReloadNotifications: alerts.Reload, Reconnect: collector.Reconnect}
 	snapshots.Register(m)
+	updater := &sysupdate.Service{
+		State:          state,
+		CurrentVersion: gateway.Version,
+		Alerts:         alerts,
+		ExportBackup:   snapshots.ExportSnapshot,
+	}
+	updater.Register(m)
 	monitors.Alerts = alerts
 	guard := vps.NewGuard(monitors, alerts)
 	guard.Register(m)
@@ -222,6 +230,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	if cfg.VPSAutoRefresh {
 		p.launch(func() { loop(ctx, 5*time.Second, 30*time.Minute, func() { monitors.Refresh(ctx, "", false) }) })
 	}
+	p.launch(func() { loop(ctx, 30*time.Second, 10*time.Minute, func() { updater.RunTick(ctx) }) })
 	p.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Reject dot segments before ServeMux can redirect them onto another route.
 		checked := r.URL.Path
@@ -230,15 +239,24 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 			checked = r.URL.EscapedPath()
 		}
 		if strings.Contains(checked, "//") || (checked != "/" && path.Clean(checked) != strings.TrimSuffix(checked, "/")) {
+			setSecurityHeaders(w)
 			notFound(w)
 			return
 		}
 		if live.Upgrade(w, r, &a) {
 			return
 		}
+		setSecurityHeaders(w)
 		handler.ServeHTTP(w, r)
 	})
 	return p, nil
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "same-origin")
 }
 
 func cors(next http.Handler) http.Handler {

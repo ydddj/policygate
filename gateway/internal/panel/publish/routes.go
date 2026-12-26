@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +11,13 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
+	"policygate/gateway/internal/gateway"
 	"policygate/gateway/internal/panel/api"
 	"policygate/gateway/internal/panel/auth"
 	"policygate/gateway/internal/panel/compiler"
@@ -63,13 +67,64 @@ func (s *Service) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
+	rc := http.NewResponseController(w)
+	var mu sync.Mutex
+	closed := false
+	write := func(frame string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed || r.Context().Err() != nil {
+			return false
+		}
+		if _, err := fmt.Fprint(w, frame); err != nil {
+			closed = true
+			return false
+		}
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			closed = true
+			return false
+		}
+		return true
+	}
 	send := func(kind string, v api.M) {
 		data, _ := json.Marshal(v)
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data)
-		http.NewResponseController(w).Flush()
+		write(fmt.Sprintf("event: %s\ndata: %s\n\n", kind, data))
 	}
+	interval := s.keepalive
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				if !write(": keepalive\n\n") {
+					return
+				}
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	stopHeartbeat := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			<-doneCh
+		})
+	}
+	defer stopHeartbeat()
+
 	s = s.bound()
 	res := s.run(r.Context(), b, strings.HasSuffix(r.Pattern, "/apply"), false, send)
+	stopHeartbeat()
 	send("result", res)
 }
 
@@ -154,7 +209,15 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 			return api.Fail(409, "线上制品或网关校验失败")
 		}
 		ts, _ := remoteaccess.LoadTailscale(s.SecretsDir)
-		return api.Obj(s.reload(r.Context(), m, ts)["gateway_sync"]), nil
+		if r.Context().Err() != nil {
+			return api.Fail(409, "线上制品或网关校验失败")
+		}
+		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
+		defer cancel()
+		return api.Obj(s.reload(commitCtx, m, ts)["gateway_sync"]), nil
+	}
+	if s.Remote != nil && (s.busy == nil || !s.busy.Load()) {
+		s.Remote.Reconcile(r.Context())
 	}
 
 	var j *batch
@@ -172,6 +235,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 		}
 	}
 	s.Live.RLock()
+	publishBusy := s.busy != nil && s.busy.Load()
 	m := s.Manifest()
 	live, _ := store.ReadFile(s.DataDir, "live/policy.yaml")
 	remoteChanged := s.Remote != nil && s.Remote.DraftChanged()
@@ -185,7 +249,7 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	}
 	s.Live.RUnlock()
 	synced := s.synced(m)
-	res := api.M{"gateway_sync": m["gateway_sync"], "gateway_synced": synced, "gateway_out_of_sync": m != nil && s.Controller != nil && !synced}
+	res := api.M{"gateway_sync": m["gateway_sync"], "gateway_synced": synced, "gateway_out_of_sync": m != nil && s.Controller != nil && !synced, "publish_busy": publishBusy}
 	draft, _ := s.ReadPolicy()
 	dirty := remoteChanged || string(draft) != string(live) || nodeparser.Dirty(s.State, m)
 	if j != nil {
@@ -260,6 +324,11 @@ func (s *Service) status(r *http.Request, b api.M) (api.M, *api.Failure) {
 	res["embedded_gateway"] = s.Config.Embedded
 	res["gateway_kernel"] = kernel
 	res["settings_generation"] = s.Settings.Generation()
+	appVersion := strings.TrimSpace(gateway.Version)
+	if appVersion == "" {
+		appVersion = "dev"
+	}
+	res["app_version"] = appVersion
 	res["features"] = features
 	res["dirty"] = dirty
 	res["has_live"] = m != nil
