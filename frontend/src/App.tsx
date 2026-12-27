@@ -58,7 +58,6 @@ import {
   syncDashboardDocumentTheme,
   syncPanelDocumentTheme,
   THEME_BG_COLORS,
-  togglePanelTheme,
 } from "./utils/startup";
 import { displayVer } from "./utils/systemUpdate";
 
@@ -115,12 +114,13 @@ export function App() {
   }
   const isLoginView = Boolean(auth && auth.auth_required && !auth.authenticated);
   const toggleTheme = useCallback(() => {
-    setDark((prev) => togglePanelTheme(prev));
+    setDark((prev) => !prev);
   }, []);
 
   useLayoutEffect(() => {
     if (!isLoginView) return;
     syncPanelDocumentTheme(dark);
+    persistAppTheme(dark);
   }, [dark, isLoginView]);
 
   useEffect(() => {
