@@ -556,14 +556,16 @@ test("login page renders non-submitting theme toggle button and shares lifted th
   assert.match(appSource, /<Panel[\s\S]*?dark=\{dark\}[\s\S]*?onToggleTheme=\{toggleTheme\}/);
 
   // toggleTheme keeps React state updater pure and delegates side effects to useLayoutEffect.
+  assert.match(appSource, /const committedDarkRef = useRef\(dark\);/);
   assert.match(appSource, /const toggleTheme = useCallback\(\(\) => \{\s*setDark\(\(prev\) => !prev\);\s*\}, \[\]\);/);
   assert.doesNotMatch(appSource, /\btogglePanelTheme\b/);
 
-  // Login view syncs panel theme and persists preference on entry/return without interfering with !auth loading.
+  // Persist pp-theme only when dark actually changed via toggle; entering login view (e.g. 401 from /dashboard)
+  // syncs document theme without unconditionally overwriting cross-tab pp-theme preference.
   assert.match(appSource, /const isLoginView = Boolean\(auth && auth\.auth_required && !auth\.authenticated\);/);
   assert.match(
     appSource,
-    /useLayoutEffect\(\(\) => \{\s*if \(!isLoginView\) return;\s*syncPanelDocumentTheme\(dark\);\s*persistAppTheme\(dark\);\s*\}, \[dark, isLoginView\]\);/
+    /useLayoutEffect\(\(\) => \{\s*if \(committedDarkRef\.current !== dark\) \{\s*committedDarkRef\.current = dark;\s*persistAppTheme\(dark\);\s*\}\s*if \(!isLoginView\) return;\s*syncPanelDocumentTheme\(dark\);\s*\}, \[dark, isLoginView\]\);/
   );
 
   // Login card header button must explicitly be type="button" so clicking inside <form> never submits.

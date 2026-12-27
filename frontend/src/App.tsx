@@ -104,6 +104,7 @@ export function App() {
   const logoutBusyRef = useRef(false);
   const authLoadingRevealedRef = useRef(false);
   const [dark, setDark] = useState<boolean>(() => readInitialDarkTheme());
+  const committedDarkRef = useRef(dark);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -118,9 +119,12 @@ export function App() {
   }, []);
 
   useLayoutEffect(() => {
+    if (committedDarkRef.current !== dark) {
+      committedDarkRef.current = dark;
+      persistAppTheme(dark);
+    }
     if (!isLoginView) return;
     syncPanelDocumentTheme(dark);
-    persistAppTheme(dark);
   }, [dark, isLoginView]);
 
   useEffect(() => {
