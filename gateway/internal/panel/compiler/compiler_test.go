@@ -379,3 +379,247 @@ func TestSelectorRegionSkipsURLValidationAndCopy(t *testing.T) {
 		}
 	})
 }
+
+func TestFallbackPolicyCompilationAndValidation(t *testing.T) {
+	t.Run("valid_fallback_globals_and_intervals", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"probe_interval":         "45s",
+				"fallback_max_failed":    4,
+				"fallback_recover_times": 3,
+				"fallback_cooldown":      "2m",
+				"fallback_auto_failback": false,
+				"list": []any{
+					api.M{"name": "hk-default", "filter": "^HK"},
+					api.M{"name": "us-custom", "filter": "^US", "type": "fallback", "interval": "30s"},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-fb-default", "type": "fallback", "options": []any{"hk-default", "us-custom"}},
+				api.M{"name": "scene-fb-custom", "type": "fallback", "interval": "90s", "options": []any{"us-custom", "DIRECT"}},
+			},
+			"routes": []any{},
+			"final":  "scene-fb-default",
+		}
+		res := Compile(p)
+		if !res.OK {
+			t.Fatalf("expected compile OK, got errors: %v", res.Errors)
+		}
+		fb := api.Obj(res.Rules["fallback"])
+		if fb == nil {
+			t.Fatalf("expected rules.fallback to be populated")
+		}
+		if fb["max_failed_times"] != 4 || fb["recover_success_times"] != 3 || fb["switch_cooldown"] != "2m" || fb["auto_failback"] != false {
+			t.Fatalf("unexpected rules.fallback: %v", fb)
+		}
+		byRegion := map[string]api.M{}
+		for _, r := range res.Rules["regions"].([]api.M) {
+			byRegion[api.S(r, "id")] = r
+		}
+		if byRegion["hk-default"]["interval"] != "45s" || byRegion["us-custom"]["interval"] != "30s" {
+			t.Fatalf("unexpected region intervals: hk=%v us=%v", byRegion["hk-default"]["interval"], byRegion["us-custom"]["interval"])
+		}
+		byScene := map[string]api.M{}
+		for _, g := range res.Rules["groups"].([]api.M) {
+			byScene[api.S(g, "id")] = g
+		}
+		if byScene["scene-fb-default"]["interval"] != "45s" || byScene["scene-fb-custom"]["interval"] != "90s" {
+			t.Fatalf("unexpected scene intervals: default=%v custom=%v", byScene["scene-fb-default"]["interval"], byScene["scene-fb-custom"]["interval"])
+		}
+	})
+
+	t.Run("invalid_fallback_parameters_rejected", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"fallback_max_failed":    0,
+				"fallback_recover_times": 99,
+				"fallback_cooldown":      "0s",
+				"fallback_auto_failback": "yes",
+				"list": []any{
+					api.M{"name": "hk-bad", "filter": "^HK", "type": "fallback", "interval": "2s"},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-bad", "type": "fallback", "interval": "3h", "options": []any{"hk-bad"}},
+			},
+			"routes": []any{},
+			"final":  "scene-bad",
+		}
+		res := Compile(p)
+		if res.OK {
+			t.Fatalf("expected compile errors for invalid fallback fields")
+		}
+		joined := strings.Join(res.Errors, "\n")
+		for _, want := range []string{
+			"regions.fallback_max_failed",
+			"regions.fallback_recover_times",
+			"regions.fallback_cooldown",
+			"regions.fallback_auto_failback",
+			"区域 hk-bad interval 无效",
+			"场景 scene-bad interval 无效",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected error %q in %q", want, joined)
+			}
+		}
+	})
+
+	t.Run("non-string interval and fallback_cooldown rejected", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"fallback_cooldown": 30,
+				"list": []any{
+					api.M{"name": "hk-num", "filter": "^HK", "type": "fallback", "interval": 45},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-bool", "type": "fallback", "interval": true, "options": []any{"hk-num"}},
+			},
+			"routes": []any{},
+			"final":  "scene-bool",
+		}
+		res := Compile(p)
+		if res.OK {
+			t.Fatalf("expected compile errors for non-string interval/fallback_cooldown")
+		}
+		joined := strings.Join(res.Errors, "\n")
+		for _, want := range []string{
+			"regions.fallback_cooldown",
+			"区域 hk-num interval 无效",
+			"场景 scene-bool interval 无效",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("missing expected error %q in %q", want, joined)
+			}
+		}
+	})
+}
+
+func TestSmartGroupTypeCompilationAndValidation(t *testing.T) {
+	t.Run("region_smart_and_auto_type_compile", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"probe_interval": "45s",
+				"auto_type":      " Smart ",
+				"auto_interval":  "15m",
+				"auto_tolerance": 80,
+				"list": []any{
+					api.M{"name": "hk-smart", "filter": "^HK", "type": "smart", "url": "https://probe.example.test/generate_204"},
+					api.M{"name": "jp-smart-norm", "filter": "^JP", "type": " Smart ", "interval": "30s"},
+				},
+			},
+			"scenes": []any{
+				api.M{"name": "scene-default", "options": []any{"hk-smart", "jp-smart-norm"}},
+			},
+			"routes": []any{},
+			"final":  "scene-default",
+		}
+		res := Compile(p)
+		if !res.OK {
+			t.Fatalf("expected compile OK, got errors: %v", res.Errors)
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("unexpected warnings: %v", res.Warnings)
+		}
+		byID := map[string]api.M{}
+		for _, item := range res.Rules["regions"].([]api.M) {
+			byID[api.S(item, "id")] = item
+		}
+		if got := byID["hk-smart"]; got["type"] != "smart" || got["interval"] != "45s" || got["url"] != "https://probe.example.test/generate_204" {
+			t.Fatalf("unexpected hk-smart: %+v", got)
+		}
+		if got := byID["jp-smart-norm"]; got["type"] != "smart" || got["interval"] != "30s" {
+			t.Fatalf("unexpected jp-smart-norm: %+v", got)
+		}
+		if got := byID[auto]; got["type"] != "smart" || got["interval"] != "15m" || got["tolerance"] != 80 {
+			t.Fatalf("unexpected auto region: %+v", got)
+		}
+	})
+
+	t.Run("auto_type_defaults_and_aliases", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			hasKey  bool
+			val     any
+			want    string
+			wantErr bool
+		}{
+			{name: "omitted", hasKey: false, want: "urltest"},
+			{name: "empty", hasKey: true, val: "   ", want: "urltest"},
+			{name: "urltest", hasKey: true, val: "urltest", want: "urltest"},
+			{name: "url-test", hasKey: true, val: "URL-TEST", want: "urltest"},
+			{name: "smart", hasKey: true, val: "smart", want: "smart"},
+			{name: "unknown", hasKey: true, val: "fallback", wantErr: true},
+			{name: "non-string", hasKey: true, val: 123, wantErr: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				reg := api.M{"list": []any{}}
+				if tc.hasKey {
+					reg["auto_type"] = tc.val
+				}
+				p := api.M{"regions": reg, "scenes": []any{}, "routes": []any{}, "final": "DIRECT"}
+				res := Compile(p)
+				if tc.wantErr {
+					if res.OK {
+						t.Fatalf("expected compile error for auto_type=%v", tc.val)
+					}
+					if !strings.Contains(strings.Join(res.Errors, "\n"), "regions.auto_type") {
+						t.Fatalf("expected regions.auto_type error, got %v", res.Errors)
+					}
+					return
+				}
+				if !res.OK {
+					t.Fatalf("unexpected compile errors: %v", res.Errors)
+				}
+				var gotAuto api.M
+				for _, item := range res.Rules["regions"].([]api.M) {
+					if api.S(item, "id") == auto {
+						gotAuto = item
+					}
+				}
+				if gotAuto == nil || api.S(gotAuto, "type") != tc.want {
+					t.Fatalf("auto region = %+v, want type %q", gotAuto, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("smart_region_rejects_invalid_url", func(t *testing.T) {
+		p := api.M{
+			"regions": api.M{
+				"list": []any{
+					api.M{"name": "hk-smart-bad-url", "filter": "^HK", "type": "smart", "url": "not-a-url"},
+				},
+			},
+			"scenes": []any{},
+			"routes": []any{},
+			"final":  "DIRECT",
+		}
+		res := Compile(p)
+		if res.OK || !strings.Contains(strings.Join(res.Errors, "\n"), "策略组 hk-smart-bad-url URL 无效") {
+			t.Fatalf("expected invalid URL error, got ok=%v errors=%v", res.OK, res.Errors)
+		}
+	})
+
+	t.Run("scene_rejects_smart_type", func(t *testing.T) {
+		for _, rawType := range []string{"smart", " Smart ", "SMART"} {
+			t.Run(strings.TrimSpace(rawType), func(t *testing.T) {
+				p := api.M{
+					"regions": api.M{"list": []any{}},
+					"scenes": []any{
+						api.M{"name": "scene-smart", "type": rawType, "options": []any{"DIRECT"}},
+					},
+					"routes": []any{},
+					"final":  "scene-smart",
+				}
+				res := Compile(p)
+				if res.OK {
+					t.Fatalf("expected compile error for scene type %q", rawType)
+				}
+				if !strings.Contains(strings.Join(res.Errors, "\n"), "场景 scene-smart 不支持 smart 类型") {
+					t.Fatalf("unexpected errors for scene type %q: %v", rawType, res.Errors)
+				}
+			})
+		}
+	})
+}

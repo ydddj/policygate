@@ -1,4 +1,6 @@
-export type RegionGroupType = "fallback" | "urltest" | "selector";
+export type RegionGroupType = "fallback" | "urltest" | "smart" | "selector";
+export type SceneGroupType = "selector" | "urltest" | "fallback";
+export type AutoRegionGroupType = "urltest" | "smart";
 
 export interface SplitGroupIcon {
   surge?: string;
@@ -26,13 +28,15 @@ export interface RegionConfig {
   filter: string;
   prefer?: string;
   type?: RegionGroupType;
+  interval?: string;
 }
 
 export interface SceneConfig {
   icon?: GroupIconValue;
   name: string;
   note?: string;
-  type?: RegionGroupType;
+  type?: SceneGroupType;
+  interval?: string;
   options: string[];
 }
 
@@ -137,8 +141,13 @@ export interface PolicyDocument {
   regions: {
     probe_interval?: string;
     list: RegionConfig[];
+    auto_type?: AutoRegionGroupType;
     auto_interval?: string;
     auto_tolerance?: number;
+    fallback_max_failed?: number;
+    fallback_recover_times?: number;
+    fallback_cooldown?: string;
+    fallback_auto_failback?: boolean;
   };
   scenes: SceneConfig[];
   routes: RouteRule[];
@@ -739,6 +748,7 @@ export interface FeatureFlags {
   iptv_enabled: boolean;
   unifi_configured: boolean;
   ikuai_configured?: boolean;
+  openwrt_configured?: boolean;
   conn_agents_configured: boolean;
   conn_agents_count?: number;
   agh_configured: boolean;
@@ -907,6 +917,25 @@ export interface SubscriptionNodesPreviewResponse {
 
 // ---------------- Live Runtime (Gateway Clash API) ----------------
 
+export type RuntimeFallbackMode = "auto" | "failover" | "degraded" | "manual_override";
+
+export interface RuntimeFallbackState {
+  tag: string;
+  kind: "region" | "scene" | string;
+  mode: RuntimeFallbackMode;
+  primary: string;
+  expected_now: string;
+  actual_now: string;
+  interval: string;
+  auto_failback: boolean;
+  consecutive_failures: number;
+  primary_recover_successes: number;
+  last_probe_at?: string;
+  last_probe_latency_ms: number;
+  last_switch_at?: string;
+  last_reason?: string;
+}
+
 export interface RuntimeGroup {
   name: string;
   type: string;
@@ -920,6 +949,7 @@ export interface RuntimeGroup {
   delay: number | null;
   alive: boolean;
   selectable: boolean;
+  fallback?: RuntimeFallbackState;
 }
 
 export interface RuntimeProxyLeaf {
@@ -953,6 +983,7 @@ export interface RuntimeOverview {
   gateway_driver?: string;
   deployment_mode?: DeploymentMode;
   gateway_configured?: boolean;
+  fallback_enabled?: boolean;
   group_icons?: GroupIconsConfig;
   groups: RuntimeGroup[];
   proxies: Record<string, RuntimeProxyLeaf>;
@@ -1140,7 +1171,8 @@ export interface TrafficClientRow {
   container_name: string;
   display_name: string;
   device_name: string;
-  device_source: "container" | "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
+  device_source: "container" | "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
+  device_icon_url?: string;
   upload_bytes: number;
   download_bytes: number;
   total_bytes: number;
@@ -1216,6 +1248,7 @@ export interface TrafficSummaryResponse {
       client_key: string;
       display_name: string;
       source_ip: string;
+      device_icon_url?: string;
       container_host: string;
       container_name: string;
       total_bytes: number;
@@ -1302,13 +1335,17 @@ export interface QuotaForecastResponse {
 export interface TrafficDeviceItem {
   ip: string;
   display_name: string;
-  source: "manual" | "unifi" | "ikuai" | "wireguard" | "ip";
+  source: "manual" | "unifi" | "ikuai" | "openwrt" | "wireguard" | "ip";
+  device_icon_url?: string;
   manual_alias: string;
   manual_note: string;
   unifi_name: string;
   unifi_hostname: string;
+  unifi_model?: string;
   ikuai_name?: string;
   ikuai_hostname?: string;
+  openwrt_name?: string;
+  openwrt_hostname?: string;
   mac: string;
   wg_name: string;
 }
@@ -1323,6 +1360,10 @@ export interface TrafficDevicesResponse {
   ikuai_synced_at?: string | null;
   ikuai_count?: number;
   ikuai_last_error?: string | null;
+  openwrt_configured?: boolean;
+  openwrt_synced_at?: string | null;
+  openwrt_count?: number;
+  openwrt_last_error?: string | null;
 }
 
 export interface UniFiSyncResponse {
@@ -1335,6 +1376,15 @@ export interface UniFiSyncResponse {
 }
 
 export interface IkuaiSyncResponse {
+  ok: boolean;
+  configured: boolean;
+  cached?: boolean;
+  synced_count: number;
+  updated_at: string | null;
+  error: string | null;
+}
+
+export interface OpenWrtSyncResponse {
   ok: boolean;
   configured: boolean;
   cached?: boolean;
@@ -1369,10 +1419,59 @@ export interface ConnectionEnrichmentItem {
   source_ip: string;
   device_name: string;
   device_source: string;
+  device_icon_url?: string;
+  container_icon_url?: string;
   container_host: string;
   container_name: string;
   container_mode: string;
   display_label: string;
+}
+
+export type DeviceIconCatalogSource = "all" | "app" | "ui" | "unifi";
+
+export interface DeviceIconCatalogItem {
+  source: "app" | "ui" | "unifi";
+  id: string;
+  name: string;
+  subtitle?: string;
+  icon_url: string;
+}
+
+export interface DeviceIconCatalogResponse {
+  items: DeviceIconCatalogItem[];
+  total_matched: number;
+  sources: {
+    app: { count: number; ready: boolean };
+    ui: { count: number; ready: boolean };
+    unifi: { count: number; ready: boolean; available: boolean };
+  };
+}
+
+export type DeviceIconOverrideTarget =
+  | { kind: "device"; ip: string }
+  | { kind: "container"; container_host: string; container_name: string };
+
+export type DeviceIconOverrideRequest = DeviceIconOverrideTarget & { icon_url: string };
+
+export interface CustomDeviceIconItem {
+  file: string;
+  icon_url: string;
+  format: string;
+  bytes: number;
+  updated_at: string;
+}
+
+export interface CustomDeviceIconsResponse {
+  items: CustomDeviceIconItem[];
+  count: number;
+}
+
+export interface CustomDeviceIconImportResponse {
+  ok: boolean;
+  file: string;
+  icon_url: string;
+  format: string;
+  bytes: number;
 }
 
 export interface EnrichConnectionsResponse {
@@ -1464,6 +1563,7 @@ export interface DnsTopClient {
   count: number;
   device_name: string;
   device_source: string;
+  device_icon_url?: string;
 }
 
 export interface DnsStatusResponse {
@@ -1511,6 +1611,7 @@ export interface DnsQuerylogItem {
   client: string;
   device_name: string;
   device_source: string;
+  device_icon_url?: string;
   domain: string;
   query_type: string;
   answers: string[];
@@ -1817,6 +1918,54 @@ export interface IkuaiTestResponse {
   auth_mode?: IkuaiAuthMode;
   device_count: number;
   latency_ms: number;
+  error: string | null;
+}
+
+export type OpenWrtAuthMode = "key" | "password";
+export type OpenWrtKeySource = "pasted" | "managed" | "path";
+
+export interface OpenWrtSampleDevice {
+  ip: string;
+  name: string;
+  mac: string;
+  online: boolean;
+  source: string;
+}
+
+export interface OpenWrtSettingsResponse {
+  configured: boolean;
+  auth_mode: OpenWrtAuthMode;
+  host: string;
+  port: number;
+  username: string;
+  key_source: OpenWrtKeySource;
+  key_path: string;
+  has_private_key: boolean;
+  key_fingerprint: string;
+  has_password: boolean;
+  host_key_trusted: boolean;
+  host_key_fingerprint: string;
+  synced_count: number;
+  synced_at: string | null;
+  last_error: string | null;
+}
+
+export interface OpenWrtTestResponse {
+  ok: boolean;
+  auth_mode?: OpenWrtAuthMode;
+  device_count: number;
+  named_count: number;
+  latency_ms: number;
+  host_key_saved: boolean;
+  host_key_mismatch: boolean;
+  host_key_fingerprint: string;
+  old_host_key_fingerprint?: string;
+  sources_present: {
+    dhcp_leases: boolean;
+    arp: boolean;
+    uci_dhcp: boolean;
+  };
+  sample_devices: OpenWrtSampleDevice[];
   error: string | null;
 }
 

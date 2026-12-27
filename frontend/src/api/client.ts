@@ -8,6 +8,12 @@ import type {
   RuntimeMode,
   ConnAgentEntry,
   ConnAgentsResponse,
+  CustomDeviceIconImportResponse,
+  CustomDeviceIconsResponse,
+  DeviceIconCatalogResponse,
+  DeviceIconCatalogSource,
+  DeviceIconOverrideRequest,
+  DeviceIconOverrideTarget,
   DashboardGeoEntry,
   DashboardOrigin,
   DashboardLatencyHistoryResponse,
@@ -103,6 +109,11 @@ import type {
   IkuaiSettingsResponse,
   IkuaiSyncResponse,
   IkuaiTestResponse,
+  OpenWrtAuthMode,
+  OpenWrtKeySource,
+  OpenWrtSettingsResponse,
+  OpenWrtSyncResponse,
+  OpenWrtTestResponse,
   VPSMonitor,
   VPSMonitorsResponse,
   VPSTestResponse,
@@ -658,6 +669,47 @@ export const api = {
     }),
   syncUnifiDevices: () => req<UniFiSyncResponse>("/api/traffic/devices/sync-unifi", { method: "POST" }),
   syncIkuaiDevices: () => req<IkuaiSyncResponse>("/api/traffic/devices/sync-ikuai", { method: "POST" }),
+  syncOpenwrtDevices: () => req<OpenWrtSyncResponse>("/api/traffic/devices/sync-openwrt", { method: "POST" }),
+  getDeviceIconCatalog: (params?: { source?: DeviceIconCatalogSource; q?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.source) qs.set("source", params.source);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req<DeviceIconCatalogResponse>(`/api/devices/icons/catalog${suffix}`);
+  },
+  setDeviceIconOverride: (payload: DeviceIconOverrideRequest) =>
+    req<{ ok: boolean; key: string; icon_url: string }>("/api/devices/icon-override", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteDeviceIconOverride: (payload: DeviceIconOverrideTarget) =>
+    req<{ ok: boolean; key: string; removed: boolean }>("/api/devices/icon-override", {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    }),
+  listCustomDeviceIcons: () => req<CustomDeviceIconsResponse>("/api/devices/icons/custom"),
+  importDeviceIconUrl: (url: string) =>
+    req<CustomDeviceIconImportResponse>("/api/devices/icons/import-url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  uploadDeviceIcon: async (file: File): Promise<CustomDeviceIconImportResponse> => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await adminFetch("/api/devices/icons/upload", {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return res.json();
+  },
+  deleteCustomDeviceIcon: (file: string) =>
+    req<{ ok: boolean; deleted: boolean }>(`/api/devices/icons/custom/${encodeURIComponent(file)}`, {
+      method: "DELETE",
+    }),
   getConnAgents: () => req<ConnAgentsResponse>("/api/traffic/agents"),
   enrichConnections: (
     connections: {
@@ -949,6 +1001,48 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  getOpenwrtSettings: () => req<OpenWrtSettingsResponse>("/api/settings/openwrt"),
+  saveOpenwrtSettings: (payload: {
+    auth_mode?: OpenWrtAuthMode;
+    host: string;
+    port?: number;
+    username?: string;
+    key_source?: OpenWrtKeySource;
+    private_key?: string;
+    key_path?: string;
+    clear_private_key?: boolean;
+    password?: string;
+    clear_password?: boolean;
+    reset_host_key?: boolean;
+    expected_host_key_fingerprint?: string;
+  }) =>
+    req<OpenWrtSettingsResponse>("/api/settings/openwrt", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteOpenwrtSettings: () =>
+    req<OpenWrtSettingsResponse & { ok: boolean; deleted: boolean }>("/api/settings/openwrt", {
+      method: "DELETE",
+    }),
+  testOpenwrtSettings: (payload: {
+    auth_mode?: OpenWrtAuthMode;
+    host?: string;
+    port?: number;
+    username?: string;
+    key_source?: OpenWrtKeySource;
+    private_key?: string;
+    key_path?: string;
+    use_saved_private_key?: boolean;
+    password?: string;
+    use_saved_password?: boolean;
+    trust_host_key?: boolean;
+    reset_host_key?: boolean;
+    expected_host_key_fingerprint?: string;
+  }) =>
+    req<OpenWrtTestResponse>("/api/settings/openwrt/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   // Managed Remote Access (Phase 1A/1B)
   getRemoteAccess: async (probeGateway = false): Promise<RemoteAccessStateResponse> => {
@@ -1091,6 +1185,12 @@ export const api = {
       method: "POST",
       headers: REMOTE_ACCESS_CSRF_HEADERS,
       body: JSON.stringify(snapshotId ? { snapshot_id: snapshotId } : {}),
+    }),
+
+  resumeFallbackGroup: (group?: string) =>
+    req<{ ok: boolean; resumed: number }>("/api/runtime/fallback/resume", {
+      method: "POST",
+      body: JSON.stringify(group ? { group } : {}),
     }),
 };
 

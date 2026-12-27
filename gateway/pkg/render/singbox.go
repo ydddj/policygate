@@ -61,7 +61,7 @@ func (j job) outbounds() []obj {
 			}
 		}
 		b := newObj("type", "selector", "tag", g.id, "outbounds", g.children)
-		if g.raw.s("type") == "urltest" {
+		if typ := g.raw.s("type"); typ == "urltest" || typ == "smart" {
 			b.set("type", "urltest", "url", j.delay(g.raw))
 			if g.kind == "region" {
 				b.set("interval", g.raw.or("interval", "10m"))
@@ -69,7 +69,7 @@ func (j job) outbounds() []obj {
 					b.set("tolerance", n)
 				}
 			}
-		} else if g.kind == "region" && g.raw.s("type") == "fallback" {
+		} else if g.raw.s("type") == "fallback" && len(g.children) > 0 {
 			b.set("default", g.children[0])
 		}
 		out = append(out, b)

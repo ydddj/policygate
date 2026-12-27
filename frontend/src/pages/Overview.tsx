@@ -40,6 +40,7 @@ import type {
   DnsConfigResponse,
   DnsStatusResponse,
   FeatureFlags,
+  RuntimeFallbackState,
   RuntimeGroup,
   RuntimeOverview,
   VPSMonitor,
@@ -58,6 +59,7 @@ import {
 import {
   classifyLatencyBucket,
   formatGatewayLogDisplay,
+  formatRuntimeGroupTypeLabel,
   isGatewayWarnOrError,
   summarizeLatencyBuckets,
 } from "../utils/uiHelpers";
@@ -85,22 +87,87 @@ const LATENCY_COLORS = {
   untested: "color-mix(in srgb, var(--text-muted) 42%, transparent)",
 };
 
-function formatRuntimeGroupTypeLabel(runtimeType: string, configuredType?: string): string {
-  const rt = (runtimeType || "").trim().toLowerCase();
-  const pt = (configuredType || "").trim().toLowerCase();
-  if (rt === "urltest" || rt === "url-test") return "自动测速";
-  if (rt === "fallback") return "故障转移";
-  if (rt === "selector" || rt === "select") {
-    if (pt === "fallback") return "故障转移";
-    if (pt === "urltest" || pt === "url-test") return "自动测速";
-    return "手动选择";
+function formatFallbackReason(reason?: string): string {
+  const raw = (reason || "").trim();
+  if (!raw) return "";
+  const failMatch = /^primary_probe_failed_(\d+)_of_(\d+)$/.exec(raw);
+  if (failMatch) {
+    return `主节点连续探测失败 ${failMatch[1]}/${failMatch[2]} 次`;
   }
-  if (rt === "loadbalance" || rt === "load-balance") return "负载均衡";
-  if (rt === "relay") return "链式代理";
-  if (rt === "direct") return "直连";
-  if (rt === "reject" || rt === "rejectdrop" || rt === "reject-drop" || rt === "block") return "拦截";
-  if (rt === "pass") return "跳过";
-  return runtimeType;
+  switch (raw) {
+    case "initialized":
+      return "已初始化";
+    case "reconciled_primary":
+      return "启动对齐主节点";
+    case "reconciled_new_config":
+      return "新配置已重置至主节点";
+    case "reconciled_cached_backup":
+      return "沿用缓存中的备用节点";
+    case "startup_primary_unhealthy":
+      return "启动时主节点不可用，已切换备用";
+    case "primary_healthy":
+      return "主节点探测正常";
+    case "primary_failed":
+      return "主节点连续失败，已切换备用";
+    case "backup_failed":
+      return "当前备用节点不可用，已切换下一候选";
+    case "primary_recovered":
+      return "主节点恢复，已自动回切";
+    case "higher_priority_backup_recovered":
+      return "更高优先级备用节点恢复，已回切";
+    case "all_members_unhealthy":
+      return "候选节点均不可用";
+    case "recovered_from_degraded":
+      return "主节点已从全组不可用恢复";
+    case "recovered_to_backup":
+      return "备用节点已从全组不可用恢复";
+    case "manual_override":
+      return "检测到手动切换节点";
+    case "manual_override_rescue":
+      return "手动选中节点不可用，已自动兜底";
+    case "manual_resumed":
+      return "已恢复自动故障转移";
+    default:
+      return raw;
+  }
+}
+
+function formatFallbackBadge(fb?: RuntimeFallbackState): { label: string; color: string; bg: string; title: string } | null {
+  if (!fb) return null;
+  const reasonText = formatFallbackReason(fb.last_reason);
+  const reason = reasonText ? ` · ${reasonText}` : "";
+  switch (fb.mode) {
+    case "auto":
+      return {
+        label: "主节点",
+        color: "var(--good)",
+        bg: "color-mix(in srgb, var(--good) 14%, transparent)",
+        title: `故障转移运行中（主节点：${fb.primary}，周期 ${fb.interval}${reason}）`,
+      };
+    case "failover":
+      return {
+        label: "已自动切备",
+        color: "var(--warning)",
+        bg: "color-mix(in srgb, var(--warning) 16%, transparent)",
+        title: `主节点 ${fb.primary} 异常，已自动切备至 ${fb.expected_now}${reason}`,
+      };
+    case "degraded":
+      return {
+        label: "全组不可用",
+        color: "var(--critical)",
+        bg: "color-mix(in srgb, var(--critical) 16%, transparent)",
+        title: `组内所有候选均不可用，等待探测恢复${reason}`,
+      };
+    case "manual_override":
+      return {
+        label: "手动接管",
+        color: "var(--accent)",
+        bg: "color-mix(in srgb, var(--accent) 14%, transparent)",
+        title: `已手动接管为 ${fb.actual_now}（当前手动选中节点不可用时自动兜底，点击「恢复自动」切回自动故障转移）`,
+      };
+    default:
+      return null;
+  }
 }
 
 function LatencyBar({ delays }: { delays: (number | null)[] }) {
@@ -211,6 +278,7 @@ export function Overview({
   const [refreshingVpsId, setRefreshingVpsId] = useState<string | null>(null);
   const [refreshingAllVps, setRefreshingAllVps] = useState(false);
   const [switchingGroup, setSwitchingGroup] = useState<string | null>(null);
+  const [resumingFallbackGroup, setResumingFallbackGroup] = useState<string | null>(null);
   const [testingDelays, setTestingDelays] = useState<Record<string, boolean>>({});
   const [testingAll, setTestingAll] = useState(false);
   const [showUtilityGroups, setShowUtilityGroups] = useState(false);
@@ -881,6 +949,8 @@ export function Overview({
       stripEmojiEnabled && allowedStripGroupNames.has(g.name)
     );
     const groupTypeLabel = formatRuntimeGroupTypeLabel(g.type, g.policy_type);
+    const fallbackBadge = formatFallbackBadge(g.fallback);
+    const isResumingFallback = resumingFallbackGroup === g.name;
     const displayNow = g.now ? formatOverviewTargetName(g.now) : "-";
     const displayResolved = g.resolved_node ? formatOverviewTargetName(g.resolved_node) : "";
 
@@ -908,9 +978,51 @@ export function Overview({
               >
                 {displayName}
               </button>
-              <span className="shrink-0 text-[10px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+              <span
+                className="shrink-0 text-[10px] tabular-nums"
+                style={{ color: "var(--text-muted)" }}
+                title={
+                  (g.policy_type || "").trim().toLowerCase() === "smart" &&
+                  (g.type || "").trim().toLowerCase() !== "smart"
+                    ? `策略配置为智能选路 · 当前网关按 ${g.type} 运行`
+                    : undefined
+                }
+              >
                 {groupTypeLabel} · {aliveCount}/{g.all.length}
               </span>
+              {fallbackBadge && (
+                <span
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                  style={{ color: fallbackBadge.color, background: fallbackBadge.bg }}
+                  title={fallbackBadge.title}
+                >
+                  {fallbackBadge.label}
+                </span>
+              )}
+              {g.fallback?.mode === "manual_override" && (
+                <button
+                  type="button"
+                  disabled={isResumingFallback || !overview?.online}
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    setResumingFallbackGroup(g.name);
+                    try {
+                      await api.resumeFallbackGroup(g.fallback?.tag || g.name);
+                      flash("ok", `已恢复「${displayName}」自动故障转移`);
+                      await fetchOverview(true);
+                    } catch (ex) {
+                      flash("error", ex instanceof Error ? ex.message : String(ex));
+                    } finally {
+                      if (mountedRef.current) setResumingFallbackGroup(null);
+                    }
+                  }}
+                  className="relative z-10 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none cursor-pointer transition hover:opacity-85 disabled:opacity-50"
+                  style={{ color: "var(--accent)", background: "var(--surface-1)", border: "1px solid var(--border)" }}
+                  title="退出手动接管，恢复按主备顺序自动故障转移"
+                >
+                  {isResumingFallback ? "恢复中..." : "恢复自动"}
+                </button>
+              )}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               {isTesting ? (
@@ -1594,7 +1706,7 @@ export function Overview({
               临时生效 · 改永久默认 →
               <button
                 type="button"
-                className="underline font-medium cursor-pointer"
+                className="pg-inline-action font-medium cursor-pointer"
                 style={{ color: "var(--accent)" }}
                 onClick={onGoScenes}
               >

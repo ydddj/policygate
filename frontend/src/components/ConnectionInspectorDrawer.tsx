@@ -26,6 +26,7 @@ import {
   type ExitKind,
 } from "../utils/connectionHelpers";
 import { formatBytes, formatSpeed } from "../utils/format";
+import { DeviceIcon } from "./DeviceIcon";
 
 export interface ConnectionInspectorDrawerProps {
   conn: EnrichedConn | null;
@@ -451,17 +452,23 @@ export function ConnectionInspectorDrawer({
                     className="inline-flex items-center gap-1.5 font-semibold text-xs break-all"
                     style={{ color: "var(--text-primary)" }}
                   >
-                    <Box size={13} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    <DeviceIcon
+                      iconUrl={conn.containerIconUrl}
+                      alt=""
+                      size={24}
+                      fallback={<Box size={13} className="shrink-0" style={{ color: "var(--accent)" }} />}
+                    />
                     <span>
                       {conn.containerHost} · {conn.containerName}
                     </span>
                   </span>
                 ) : (
                   <span
-                    className="font-semibold text-xs break-all"
+                    className="inline-flex items-center gap-1.5 font-semibold text-xs break-all"
                     style={{ color: "var(--text-primary)" }}
                   >
-                    {conn.deviceName}
+                    <DeviceIcon iconUrl={conn.deviceIconUrl} alt="" size={24} />
+                    <span>{conn.deviceName}</span>
                   </span>
                 )}
 

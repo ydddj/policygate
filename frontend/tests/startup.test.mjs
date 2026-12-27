@@ -473,3 +473,120 @@ test("app version stays in desktop sidebar and SystemSettings without an extra m
   assert.match(appSource, /showDirtyBanner \? "pb-36 md:pb-20" : "pb-24 md:pb-12"/);
   assert.match(settingsSource, /displayVer\(sysUpdate\.current_version\)/);
 });
+
+test("login theme sync and persistence clear dashboard override and tolerate SecurityError storage", () => {
+  const store = new Map([
+    [THEME_STORAGE_KEY, "light"],
+    [DASHBOARD_THEME_STORAGE_KEY, "light"],
+  ]);
+  const mockWin = {
+    localStorage: {
+      getItem: (key) => store.get(key) ?? null,
+      setItem: (key, val) => store.set(key, val),
+    },
+    matchMedia: () => ({ matches: false }),
+  };
+
+  let metaContent = THEME_BG_COLORS.dashboardLight;
+  const mockDoc = {
+    documentElement: {
+      dataset: { theme: "light", dashboardTheme: "light" },
+      style: { colorScheme: "light", backgroundColor: THEME_BG_COLORS.dashboardLight },
+    },
+    querySelector(selector) {
+      return selector === 'meta[name="theme-color"]'
+        ? { setAttribute(_name, value) { metaContent = value; } }
+        : null;
+    },
+  };
+
+  // Syncing dark theme on login view updates DOM, clears dashboardTheme, and persists pp-theme only.
+  syncPanelDocumentTheme(true, mockDoc);
+  persistAppTheme(true, mockWin);
+  assert.equal(mockDoc.documentElement.dataset.theme, "dark");
+  assert.equal(mockDoc.documentElement.dataset.dashboardTheme, undefined);
+  assert.equal(mockDoc.documentElement.style.colorScheme, "dark");
+  assert.equal(mockDoc.documentElement.style.backgroundColor, "");
+  assert.equal(metaContent, THEME_BG_COLORS.dark);
+  assert.equal(store.get(THEME_STORAGE_KEY), "dark");
+  assert.equal(store.get(DASHBOARD_THEME_STORAGE_KEY), "light");
+
+  // Syncing back to light updates DOM and persistence cleanly.
+  syncPanelDocumentTheme(false, mockDoc);
+  persistAppTheme(false, mockWin);
+  assert.equal(mockDoc.documentElement.dataset.theme, "light");
+  assert.equal(mockDoc.documentElement.dataset.dashboardTheme, undefined);
+  assert.equal(mockDoc.documentElement.style.colorScheme, "light");
+  assert.equal(mockDoc.documentElement.style.backgroundColor, "");
+  assert.equal(metaContent, THEME_BG_COLORS.light);
+  assert.equal(store.get(THEME_STORAGE_KEY), "light");
+  assert.equal(store.get(DASHBOARD_THEME_STORAGE_KEY), "light");
+
+  // Blocked storage getter or throwing setItem must never crash theme sync/persistence.
+  const blockedWin = createBlockedStorageWindow({ prefersDark: false });
+  assert.doesNotThrow(() => {
+    syncPanelDocumentTheme(true, mockDoc);
+    persistAppTheme(true, blockedWin);
+  });
+  assert.equal(mockDoc.documentElement.dataset.theme, "dark");
+  assert.equal(metaContent, THEME_BG_COLORS.dark);
+
+  const throwingWriteWin = {
+    localStorage: {
+      getItem: () => "dark",
+      setItem: () => {
+        throw createSecurityError("quota exceeded");
+      },
+    },
+  };
+  assert.doesNotThrow(() => {
+    syncPanelDocumentTheme(false, mockDoc);
+    persistAppTheme(false, throwingWriteWin);
+  });
+  assert.equal(mockDoc.documentElement.dataset.theme, "light");
+  assert.equal(metaContent, THEME_BG_COLORS.light);
+});
+
+test("login page renders non-submitting theme toggle button and shares lifted theme state with Panel", () => {
+  const appSource = fs.readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  // Theme state is lifted to top-level App and passed down to Panel (no duplicate state in Panel).
+  const readInitialMatches = appSource.match(/useState<boolean>\(\(\) => readInitialDarkTheme\(\)\)/g) ?? [];
+  assert.equal(readInitialMatches.length, 1, "dark theme state must be lifted once in App");
+  assert.match(appSource, /<Panel[\s\S]*?dark=\{dark\}[\s\S]*?onToggleTheme=\{toggleTheme\}/);
+
+  // toggleTheme keeps React state updater pure and delegates side effects to useLayoutEffect.
+  assert.match(appSource, /const committedDarkRef = useRef\(dark\);/);
+  assert.match(appSource, /const toggleTheme = useCallback\(\(\) => \{\s*setDark\(\(prev\) => !prev\);\s*\}, \[\]\);/);
+  assert.doesNotMatch(appSource, /\btogglePanelTheme\b/);
+
+  // Persist pp-theme only when dark actually changed via toggle; entering login view (e.g. 401 from /dashboard)
+  // syncs document theme without unconditionally overwriting cross-tab pp-theme preference.
+  assert.match(appSource, /const isLoginView = Boolean\(auth && auth\.auth_required && !auth\.authenticated\);/);
+  assert.match(
+    appSource,
+    /useLayoutEffect\(\(\) => \{\s*if \(committedDarkRef\.current !== dark\) \{\s*committedDarkRef\.current = dark;\s*persistAppTheme\(dark\);\s*\}\s*if \(!isLoginView\) return;\s*syncPanelDocumentTheme\(dark\);\s*\}, \[dark, isLoginView\]\);/
+  );
+
+  // Login card header button must explicitly be type="button" so clicking inside <form> never submits.
+  const loginToggleBtnPattern = /<button(?=[^>]*data-testid="login-theme-toggle")[^>]*>[\s\S]*?<\/button>/;
+  const toggleBtnMatch = appSource.match(loginToggleBtnPattern);
+  assert.ok(toggleBtnMatch, "login page must render login-theme-toggle button");
+  const toggleBtn = toggleBtnMatch[0];
+  assert.match(toggleBtn, /type="button"/);
+  assert.match(toggleBtn, /className="pp-btn !p-1\.5 shrink-0"/);
+  assert.match(toggleBtn, /onClick=\{toggleTheme\}/);
+  assert.match(toggleBtn, /title=\{dark \? "切换到浅色模式" : "切换到深色模式"\}/);
+  assert.match(toggleBtn, /aria-label="切换深浅色"/);
+  assert.match(toggleBtn, /aria-pressed=\{dark\}/);
+  assert.match(toggleBtn, /\{dark \? <Sun size=\{15\} \/> : <Moon size=\{15\} \/>\}/);
+
+  // Guard against regex over-matching an unrelated earlier <button type="button">.
+  const misleadingSample = '<button type="button">Other</button><button data-testid="login-theme-toggle">Toggle</button>';
+  const misleadingMatch = misleadingSample.match(loginToggleBtnPattern);
+  assert.ok(misleadingMatch);
+  assert.doesNotMatch(misleadingMatch[0], /type="button"/);
+
+  // Dashboard independent theme sync inside Panel remains intact.
+  assert.match(appSource, /if \(onDashboard\) \{\s*syncDashboardDocumentTheme\(dashboardTheme \?\? "dark"\);\s*return;\s*\}/);
+});

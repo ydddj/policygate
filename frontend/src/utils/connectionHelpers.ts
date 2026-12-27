@@ -87,6 +87,7 @@ export interface SortableConnectionLike {
 export interface CachedIpDevice {
   displayName: string;
   source: string;
+  iconUrl?: string;
 }
 
 export type IpDeviceMap = Record<string, CachedIpDevice>;
@@ -96,6 +97,8 @@ export interface ResolvedConnectionSource {
   sourceLabel: string;
   deviceName: string;
   deviceSource: string;
+  deviceIconUrl?: string;
+  containerIconUrl?: string;
   isContainer: boolean;
   containerHost: string;
   containerName: string;
@@ -128,6 +131,7 @@ export interface SourcePillItem {
   label: string;
   isContainer: boolean;
   count: number;
+  iconUrl?: string;
 }
 
 export interface EnrichedConn extends ClashConnectionItem {
@@ -150,6 +154,8 @@ export interface EnrichedConn extends ClashConnectionItem {
   containerMode: string;
   deviceName: string;
   deviceSource: string;
+  deviceIconUrl?: string;
+  containerIconUrl?: string;
 }
 
 export interface HistoryConnection extends ClashConnectionItem {
@@ -201,10 +207,14 @@ function mergeAttribution(
   if (!prev || !next) return next ?? prev;
   const device = isMeaningfulDeviceName(next.device_name, next.source_ip, next.device_source) ? next : prev;
   const container = next.container_host && next.container_name ? next : prev;
+  const iconUrl = (next.device_icon_url || prev.device_icon_url || "").trim();
+  const containerIconUrl = (next.container_icon_url || prev.container_icon_url || "").trim();
   return {
     source_ip: next.source_ip || prev.source_ip,
     device_name: device.device_name,
     device_source: device.device_source,
+    ...(iconUrl ? { device_icon_url: iconUrl } : {}),
+    ...(containerIconUrl ? { container_icon_url: containerIconUrl } : {}),
     container_host: container.container_host,
     container_name: container.container_name,
     container_mode: container.container_mode,
@@ -365,10 +375,12 @@ export function buildIpDeviceMapFromDevices(
     if (!item) continue;
     const ip = normalizeIp(item.ip);
     if (!ip) continue;
+    const iconUrl = (item.device_icon_url || "").trim();
     if (!isMeaningfulDeviceName(item.display_name, ip, item.source)) continue;
     map[ip] = {
       displayName: item.display_name.trim(),
       source: (item.source || "").trim() || "device",
+      ...(iconUrl ? { iconUrl } : {}),
     };
   }
   return map;
@@ -389,7 +401,7 @@ export function reconcileIpDeviceMapFromDevices(
   for (const key of nextKeys) {
     const a = prev[key];
     const b = next[key];
-    if (!a || a.displayName !== b.displayName || a.source !== b.source) {
+    if (!a || a.displayName !== b.displayName || a.source !== b.source || (a.iconUrl || "") !== (b.iconUrl || "")) {
       return next;
     }
   }
@@ -416,11 +428,12 @@ export function learnIpDevicesFromEnrichment(
     const displayName = item.device_name.trim();
     const source = (item.device_source || "").trim() || "enriched";
     const current = (next ?? prev)[ip];
-    if (current && current.displayName === displayName && current.source === source) {
+    const iconUrl = (item.device_icon_url || current?.iconUrl || "").trim();
+    if (current && current.displayName === displayName && current.source === source && (current.iconUrl || "") === iconUrl) {
       continue;
     }
     if (!next) next = { ...prev };
-    next[ip] = { displayName, source };
+    next[ip] = { displayName, source, ...(iconUrl ? { iconUrl } : {}) };
   }
   return next ?? prev;
 }
@@ -442,6 +455,9 @@ export function resolveConnectionSource(
   const containerName = (metaEnr?.container_name || "").trim();
   const containerMode = (metaEnr?.container_mode || "").trim();
   const isContainer = Boolean(containerHost && containerName);
+  const cached = cleanIp ? ipDeviceMap[cleanIp] : undefined;
+  const deviceIconUrl = (metaEnr?.device_icon_url || cached?.iconUrl || "").trim();
+  const containerIconUrl = isContainer ? (metaEnr?.container_icon_url || "").trim() : "";
 
   let deviceName: string;
   let deviceSource: string;
@@ -450,7 +466,6 @@ export function resolveConnectionSource(
     deviceName = metaEnr!.device_name.trim();
     deviceSource = (metaEnr!.device_source || "").trim() || "enriched";
   } else {
-    const cached = cleanIp ? ipDeviceMap[cleanIp] : undefined;
     if (cached && isMeaningfulDeviceName(cached.displayName, cleanIp, cached.source)) {
       deviceName = cached.displayName.trim();
       deviceSource = cached.source || "cached";
@@ -465,6 +480,8 @@ export function resolveConnectionSource(
     sourceLabel: isContainer ? `${containerHost} · ${containerName}` : deviceName,
     deviceName,
     deviceSource: isContainer ? "container" : deviceSource,
+    ...(deviceIconUrl ? { deviceIconUrl } : {}),
+    ...(containerIconUrl ? { containerIconUrl } : {}),
     isContainer,
     containerHost,
     containerName,
@@ -602,6 +619,8 @@ export function formatDeviceSourceLabel(source: string | null | undefined): stri
   const norm = (source || "").trim().toLowerCase();
   if (norm === "manual") return "手动别名";
   if (norm === "unifi") return "UniFi";
+  if (norm === "ikuai") return "爱快";
+  if (norm === "openwrt") return "OpenWrt";
   if (norm === "wireguard") return "WireGuard";
   if (norm === "container") return "容器归因";
   return "";
@@ -699,10 +718,13 @@ export function aggregateSourcePills(
     sourceLabel: string;
     isContainer: boolean;
     sourceIp: string;
+    deviceIconUrl?: string;
+    containerIconUrl?: string;
   }[]
 ): SourcePillItem[] {
   const map = new Map<string, SourcePillItem>();
   for (const item of items) {
+    const pillIcon = item.isContainer ? item.containerIconUrl : item.deviceIconUrl;
     const existing = map.get(item.sourceKey);
     if (existing) {
       existing.count += 1;
@@ -715,12 +737,16 @@ export function aggregateSourcePills(
       ) {
         existing.label = item.sourceLabel;
       }
+      if (!existing.iconUrl && pillIcon) {
+        existing.iconUrl = pillIcon;
+      }
     } else {
       map.set(item.sourceKey, {
         key: item.sourceKey,
         label: item.sourceLabel,
         isContainer: item.isContainer,
         count: 1,
+        ...(pillIcon ? { iconUrl: pillIcon } : {}),
       });
     }
   }

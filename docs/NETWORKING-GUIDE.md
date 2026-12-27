@@ -49,7 +49,7 @@
 | :--- | :--- | :--- | :--- |
 | **UniFi（UCG / UDM / Gateway）** | ✅ 完整支持（单网口旁路由 · 中转 VLAN 多线 PBR，含 Exclude NAT 与探针对齐） | ✅ **原生内置 API 联动**（设备名/MAC/在线状态自动同步 + DDNS 读取 WAN 口 IP，网页「系统设置」热配） | [docs/routers/unifi.md](routers/unifi.md) |
 | **爱快（iKuai）** | ✅ 完整支持（DHCP 旁路由 · 下一跳/端口策略分流 PBR） | ✅ **原生内置只读设备同步**（兼容 3.x / 4.x，合并备注名/在线监控/DHCP 租约，网页「系统设置」热配生效） | [docs/routers/ikuai.md](routers/ikuai.md) |
-| **OpenWrt** | ✅ 完整支持（LuCI / 增量 UCI DHCP 选项 `3,`/`6,` · `pbr`/`ip rule` · 旧代理清场清单） | 🗓️ 只读设备表自动同步近期规划中（当前可用网页手动设备别名 + `conn-agent` 容器归因） | [docs/routers/openwrt.md](routers/openwrt.md) |
+| **OpenWrt** | ✅ 完整支持（LuCI / 增量 UCI DHCP 选项 `3,`/`6,` · `pbr`/`ip rule` · 旧代理清场清单） | ✅ **原生内置纯 Go SSH 只读设备同步**（零插件通吃 OpenWrt / ImmortalWrt / iStoreOS，采集 DHCP 租约/ARP/UCI 静态主机名，网页「系统设置」热配生效） | [docs/routers/openwrt.md](routers/openwrt.md) |
 | **MikroTik RouterOS（v7）** | ✅ 完整支持（DHCP 旁路由 · `/routing table` + LAN 入向 mangle PBR，含 FastTrack 排除） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/routeros.md](routers/routeros.md) |
 | **OPNsense / pfSense** | ✅ 完整支持（ISC/Kea DHCP 旁路由 · Gateways + 保隔离 LAN Policy Routing + Outbound NAT） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/opnsense.md](routers/opnsense.md) |
 | **普通家用硬路由（华硕 / TP-Link / 小米 / 华为等）** | ✅ 完整支持（单设备零影响灰度 · 华硕/梅林全屋旁路由 · 原厂锁机替代方案） | 数据面完整支持；设备识别使用手动设备别名 + `conn-agent` 容器归因 | [docs/routers/consumer-router.md](routers/consumer-router.md) |
@@ -74,7 +74,7 @@
 升级 PolicyGate 面板版本、前端或配置时，只重建 `panel` 容器，数据面 `gateway` 的透明转发与内置 `:53` DNS **零中断**。**务必保留原部署时的 `--env-file .env.stack` 以及任何自定义 `-f` 覆盖文件**（例如 `-f docker-compose.lxc-override.yml`），否则会丢失 `ADMIN_TOKEN`、端口绑定与目标镜像标签：
 
 ```bash
-# 方式 A：拉取 GHCR 预构建镜像并无断流重建控制面（默认使用 GHCR 2.1.0，按需用 PANEL_IMAGE 指定升级版本或私有镜像）：
+# 方式 A：拉取 GHCR 预构建镜像并无断流重建控制面（默认使用 GHCR 2.3.0，按需用 PANEL_IMAGE 指定升级版本或私有镜像）：
 PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
   docker compose -f docker-compose.stack.yml --env-file .env.stack pull panel && \
 PANEL_IMAGE=ghcr.io/jsl9208/policygate-panel:<tag> \
@@ -132,7 +132,7 @@ docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build -
    > - **方案二（保持 `panel` 独立桥接网络）**：在面板 **「系统设置 → 2. 代理网关与模板」** 将 Clash API 监听地址改为受保护的宿主机网桥/内网管理地址（如 `192.168.1.2:9095` 或 `0.0.0.0:9095` + 宿主机防火墙限源），**必须设置非空强密钥**，同步将 `GATEWAY_API_URL` 指向该可达地址（如 `http://host.docker.internal:9095` 或 `http://192.168.1.2:9095`）并重新发布使新监听生效。
 3. **停止 AIO 并拉起双容器分离栈（仅数十秒切换窗口）**：
    ```bash
-   # 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+   # 默认用 GHCR 2.3.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
    docker compose -f docker-compose.stack.yml --env-file .env.stack config -q &&
    docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
    docker compose -f docker-compose.aio.yml --env-file .env.aio down &&

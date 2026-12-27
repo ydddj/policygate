@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { DeviceIcon, isSafeDeviceIconUrl } from "../components/DeviceIcon";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/ToastProvider";
 import { spotlightCardHandlers } from "../hooks/useUiMotion";
@@ -351,6 +352,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
   const [refreshing, setRefreshing] = useState(false);
   const [syncingUnifi, setSyncingUnifi] = useState(false);
   const [syncingIkuai, setSyncingIkuai] = useState(false);
+  const [syncingOpenwrt, setSyncingOpenwrt] = useState(false);
   const { flash } = useToast();
 
   // Alias modal state
@@ -490,6 +492,23 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       flash("error", ex instanceof Error ? ex.message : String(ex));
     } finally {
       setSyncingIkuai(false);
+    }
+  };
+
+  const handleSyncOpenwrt = async () => {
+    setSyncingOpenwrt(true);
+    try {
+      const res = await api.syncOpenwrtDevices();
+      if (res.ok) {
+        flash("ok", `OpenWrt 设备名同步完成（共同步 ${res.synced_count} 条 IP 映射）`);
+        await refreshAll(true);
+      } else {
+        flash("error", res.error || "OpenWrt 同步失败");
+      }
+    } catch (ex) {
+      flash("error", ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSyncingOpenwrt(false);
     }
   };
 
@@ -752,7 +771,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
             )}
             <button
               type="button"
-              className="text-[11px] underline cursor-pointer bg-transparent border-0 ml-auto"
+              className="pg-inline-action pg-inline-action-muted text-[11px] cursor-pointer bg-transparent border-0 !ml-auto"
               style={{ color: "var(--text-secondary)" }}
               onClick={clearAllFilters}
             >
@@ -850,8 +869,15 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               <Laptop size={12} style={{ color: "var(--text-muted)" }} />
             )}
           </div>
-          <div className="text-[15px] font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
-            {kpis?.top_client?.display_name || "暂无数据"}
+          <div className="flex items-center gap-2 min-w-0">
+            <DeviceIcon
+              iconUrl={kpis?.top_client?.device_icon_url}
+              alt=""
+              size={26}
+            />
+            <div className="text-[15px] font-semibold truncate" title={kpis?.top_client?.display_name || "-"}>
+              {kpis?.top_client?.display_name || "暂无数据"}
+            </div>
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
             <span className="mono tabular-nums">{kpis?.top_client ? formatBytes(kpis.top_client.total_bytes) : "-"}</span>
@@ -954,17 +980,38 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-1.5 min-w-0">
                       {isContainer ? (
-                        <span
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
-                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                        >
-                          <Box size={11} />
-                          {c.container_host} · {c.container_name}
-                        </span>
+                        isSafeDeviceIconUrl(c.device_icon_url) ? (
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <DeviceIcon
+                              iconUrl={c.device_icon_url}
+                              alt=""
+                              size={24}
+                              fallback={<Box size={13} style={{ color: "var(--accent)" }} />}
+                            />
+                            <span className="font-medium truncate" title={`${c.container_host} · ${c.container_name}`}>
+                              {c.container_host} · {c.container_name}
+                            </span>
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold shrink-0"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            <Box size={11} />
+                            {c.container_host} · {c.container_name}
+                          </span>
+                        )
                       ) : (
-                        <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>
-                          {c.display_name}
-                        </span>
+                        <>
+                          <DeviceIcon
+                            iconUrl={c.device_icon_url}
+                            alt=""
+                            size={24}
+                          />
+                          <span className="font-medium truncate" title={`${c.display_name} (${c.source_ip})`}>
+                            {c.display_name}
+                          </span>
+                        </>
                       )}
                       {!isContainer && c.display_name !== c.source_ip && (
                         <span className="mono text-[10px] shrink-0" style={{ color: "var(--text-muted)" }}>
@@ -1471,12 +1518,13 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
         </div>
       </div>
 
-      {/* Compact Footer Bar: gated behind conn-agent / UniFi / iKuai configuration */}
+      {/* Compact Footer Bar: gated behind conn-agent / UniFi / iKuai / OpenWrt configuration */}
       {(() => {
         const showAgents = Boolean(features?.conn_agents_configured || agents.length > 0);
         const showUnifi = Boolean(features?.unifi_configured || devicesInfo?.unifi_configured);
         const showIkuai = Boolean(features?.ikuai_configured || devicesInfo?.ikuai_configured);
-        if (!showAgents && !showUnifi && !showIkuai) return null;
+        const showOpenwrt = Boolean(features?.openwrt_configured || devicesInfo?.openwrt_configured);
+        if (!showAgents && !showUnifi && !showIkuai && !showOpenwrt) return null;
         return (
           <div className="pp-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
             {showAgents && (
@@ -1513,7 +1561,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
               </div>
             )}
 
-            {(showUnifi || showIkuai) && (
+            {(showUnifi || showIkuai || showOpenwrt) && (
               <div className="flex items-center gap-3 ml-auto flex-wrap">
                 {showUnifi && (
                   <div className="flex items-center gap-2">
@@ -1551,6 +1599,24 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
                     </button>
                   </div>
                 )}
+                {showOpenwrt && (
+                  <div className="flex items-center gap-2">
+                    {devicesInfo && (
+                      <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        OpenWrt: 已缓存 {devicesInfo.openwrt_count ?? 0} 台
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="pp-btn !py-1 !px-2.5 text-[11px]"
+                      disabled={syncingOpenwrt}
+                      onClick={() => void handleSyncOpenwrt()}
+                    >
+                      <RefreshCw size={11} className={syncingOpenwrt ? "animate-spin" : ""} />
+                      {syncingOpenwrt ? "同步中..." : "同步 OpenWrt 设备名"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1566,7 +1632,7 @@ export function TrafficDashboard({ features, onAddRule, onGoOverview }: TrafficD
       >
         <form onSubmit={handleSaveAlias} className="space-y-3 text-xs">
           <div>
-            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / 爱快 / WireGuard）</label>
+            <label className="block mb-1 font-medium">自定义名称（优先级高于 UniFi / 爱快 / OpenWrt / WireGuard）</label>
             <input
               className="pp-input w-full"
               placeholder="例如：客厅 Apple TV / 主控 Mac mini"

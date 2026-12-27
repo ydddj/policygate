@@ -55,7 +55,7 @@ flowchart TB
 | **`gateway`** *(默认)* | `ghcr.io/jsl9208/policygate-gateway:<ver>`（`target: gateway`，默认 `sing-box 1.14.9`） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, NET_RAW, NET_BIND_SERVICE]`（仅 TUN 备选模式追加 `/dev/net/tun`） | `gateway-state:/var/lib/policygate-gateway`、`gateway-ctl-run:/run/policygate`、`./secrets/gateway-ctl.token:/run/secrets/gateway-ctl/token:ro` | 禁止 `privileged: true`；不含 SSH / Python / Node.js；默认内置 Go DNS 监听 `:53`；轮换期间可同时读取新旧令牌 |
 | **`panel`** *(默认)* | `ghcr.io/jsl9208/policygate-panel:<ver>`（`target: panel`，约 24 MB） | 独立桥接 `policygate_mgmt`（仅映射 `8080`） | `cap_drop: [ALL]` + `no-new-privileges:true` | `./data:/data`、`./secrets:/secrets`、`gateway-ctl-run:/run/policygate` | 无网络特权、无 `host` 网络、无 Docker Socket |
 | **`dns`** *(可选 `--profile agh`)* | `adguard/adguardhome:v0.107.61`（固定版本） | `network_mode: host` | `cap_drop: [ALL]` + `cap_add: [NET_BIND_SERVICE, DAC_OVERRIDE]`（`DAC_OVERRIDE` 仅用于首次创建 `nobody:nogroup` 卷下的 `work/data` 目录） | `dns-conf:/opt/adguardhome/conf`、`dns-work:/opt/adguardhome/work` | 无 `NET_ADMIN` / `NET_RAW`；启用时须设 `GATEWAY_BUILTIN_DNS_ENABLED=0` |
-| **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上 |
+| **`conn-agent`** *(可选 `--profile conn-agent`)* | `policygate-conn-agent:<ver>` | `network_mode: host` + `pid: host` | `read_only: true` + `cap_drop: [ALL]` + `cap_add: [NET_ADMIN, SYS_PTRACE]` + `no-new-privileges:true` + `apparmor:${CONN_AGENT_APPARMOR_PROFILE:-unconfined}` | `/var/run/docker.sock:ro` | 仅按需部署在需要容器粒度归因的 Docker 宿主机上；支持加载 `extras/conn-agent/apparmor.profile` 收敛至仅 `ptrace (read)` |
 
 ### 重启/升级 `panel` 不断网、不断 DNS 机制
 
@@ -132,7 +132,7 @@ flowchart TB
   使用覆盖文件时，`panel` 将直接监听宿主 `:8080`，端口映射中的回环限制不再生效。启动前设置 `ADMIN_TOKEN` 并限制防火墙访问。
   ```bash
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack config -q
-  # 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+  # 默认用 GHCR 2.3.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
   docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d
   # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml -f docker-compose.lxc-override.yml --env-file .env.stack up -d --build
   ```
@@ -151,7 +151,7 @@ openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gatewa
 
 ```bash
 docker compose -f docker-compose.stack.yml --env-file .env.stack config -q
-# 默认用 GHCR 2.1.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
+# 默认用 GHCR 2.3.0 预构建镜像，免编译（ARM64 实测约 17 秒）。
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d
 # 如需本地源码构建，改用：docker compose -f docker-compose.stack.yml --env-file .env.stack up -d --build
 ```
@@ -288,9 +288,11 @@ check_info ./secrets/gateway-ctl.token  # 401
 | `/v1/readyz` | `GET` | 容器和升级脚本的就绪探针。检查进程稳定时间、已配置的 Clash API 和所需策略路由。未就绪返回 503。`none` 模式跳过数据面 |
 | `/v1/info` | `GET` | `sing-box` 版本、编译标签（`with_quic`/`with_utls` 等）、能力矩阵与当前端口/缓存路径（替代 SSH 探测） |
 | `/v1/validate` | `POST` | 在 `0700` 临时目录执行目标容器真实 `sing-box check`（不触碰线上进程） |
-| `/v1/apply` | `POST` | 互斥原子生效（并发返回 `409`）：校验（失败返回 `422`）→ 备份 LKG → `fsync` 落盘 → 重启探活 → 失败自动回滚 LKG（返回 `rolled_back: true`） |
+| `/v1/apply` | `POST` | 互斥原子生效（并发返回 `409`）：校验（失败返回 `422`）→ 备份 LKG → `fsync` 落盘 → 重启探活 → 失败自动回滚 LKG（返回 `rolled_back: true`）；支持可选 `fallback_spec` 同步下发并随 LKG 备份和恢复，按配置摘要校验 |
 | `/v1/reload` / `/v1/rollback` | `POST` | 重载当前磁盘配置 / 手动恢复至 `config.json.lkg` |
-| `/v1/logs` | `GET` | 内存 2000 行脱敏环形日志，支持快照与 `?stream=sse` 实时流（含启动崩溃 stderr） |
+| `/v1/fallback/status` | `GET` | 查询 `sing-box` 故障转移控制器运行状态（模式 `auto`/`failover`/`degraded`/`manual_override`、主备节点、探测延迟与最近切换原因）；未配置 `clash_api` 时安全降级为 `enabled: false` |
+| `/v1/fallback/resume` | `POST` | 将指定策略组（或全部处于 `manual_override` 的策略组）退出手动接管并立即恢复自动故障转移 |
+| `/v1/logs` | `GET` | 内存 2000 行脱敏环形日志，支持快照与 `?stream=sse` 实时流（含启动崩溃 stderr 与 `source=failover` 故障转移事件） |
 | `/v1/diagnostics` | `GET` | 只读采集 `sysctl`、`nftables` 包计数、`ip rule` 与 DNS 端口监听状态 |
 
 ---
@@ -308,21 +310,21 @@ check_info ./secrets/gateway-ctl.token  # 401
 
 ### 常用升级与回滚命令
 
-GHCR 用 PolicyGate 发布标签（示例 `2.1.0`，升级时换成目标版本）。`--target-tag` 沿用 `GATEWAY_IMAGE` 的仓库，未设置时使用 `ghcr.io/jsl9208/policygate-gateway`。也可用 `--image ghcr.io/jsl9208/policygate-gateway:2.1.0` 指定完整引用。`singbox-*` 是下方自定义构建的本地标签，需配合 `--skip-pull`。
+GHCR 用 PolicyGate 发布标签（示例 `2.3.0`，升级时换成目标版本）。`--target-tag` 沿用 `GATEWAY_IMAGE` 的仓库，未设置时使用 `ghcr.io/jsl9208/policygate-gateway`。也可用 `--image ghcr.io/jsl9208/policygate-gateway:2.3.0` 指定完整引用。`singbox-*` 是下方自定义构建的本地标签，需配合 `--skip-pull`。
 
 ```bash
 # 1. 仅做升级前只读预检（不改容器、不中断转发）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag 2.1.0 \
+  --target-tag 2.3.0 \
   --dry-run
 
 # 2. 执行网关内核安全升级（仅重建 gateway，不触碰 panel 与 dns）
 ./scripts/upgrade-gateway.sh \
   --compose-file docker-compose.stack.yml \
   --env-file .env.stack \
-  --target-tag 2.1.0
+  --target-tag 2.3.0
 
 # 3. 手动回退使用快照中记录的路径和顺序
 ./scripts/upgrade-gateway.sh \
@@ -334,7 +336,7 @@ GHCR 用 PolicyGate 发布标签（示例 `2.1.0`，升级时换成目标版本�
 若非特权 LXC 启用了覆盖文件（如 `docker-compose.lxc-override.yml`），可重复追加 `--override-file`（或 `-f`）一并完成升级与回滚；预检默认 `--preflight-network auto` 在遇到 Docker 29 非特权 LXC `ip_unprivileged_port_start` 限制时会自动以无特权 `--network host` 重试只读校验：
 
 ```bash
-./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag 2.1.0
+./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --override-file docker-compose.lxc-override.yml --env-file .env.stack --target-tag 2.3.0
 ```
 
 如需在本地构建自定义版本的 `sing-box` 网关镜像（例如跟进官方最新 Release）：
@@ -401,7 +403,7 @@ PolicyGate 支持运行时切换驱动，无需推倒重建 `policy.yaml` 或重
   docker compose -f docker-compose.stack.yml --env-file .env.stack restart panel
   ```
   确认测试机业务连接未中断、DNS 解析无失败，且 `policygate-gateway` 未重启。
-- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.1.0 --dry-run`，确认返回码 `0`。
+- [ ] **内核升级只读预检演练**：执行 `./scripts/upgrade-gateway.sh --compose-file docker-compose.stack.yml --env-file .env.stack --target-tag 2.3.0 --dry-run`，确认返回码 `0`。
 - [ ] **24 小时稳定性观察**：检查 `docker stats policygate-gateway` 内存稳定、`gateway-ctl` `/v1/healthz` 中 `singbox.restarts == 0`。
 
 ### 阶段 D：切流与 10 秒紧急回退预案

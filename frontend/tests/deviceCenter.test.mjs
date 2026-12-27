@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { countdown, routeBadge, validDeviceIP, visibleDevices } from "../src/utils/deviceCenter.ts";
+import { countdown, isSafeDeviceIconUrl, routeBadge, validDeviceIP, visibleDevices } from "../src/utils/deviceCenter.ts";
 import { buildRouteUrl, parseRoute } from "../src/utils/router.ts";
 
 test("route URLs retain device filters through history", () => {
@@ -61,4 +61,96 @@ test("mobile device card uses semantic 3-row layout without 145px traffic clamp"
   assert.doesNotMatch(css, /:nth-child\(3\)|max-width:\s*145px/);
   assert.match(css, /@media\s*\(max-width:\s*520px\)[\s\S]*\.device-row\[data-boost="true"\]\s*\.device-policy/);
   assert.match(css, /@media\s*\(max-width:\s*520px\)[\s\S]*\.device-row\[data-boost="true"\]\s*\.device-actions/);
+});
+
+test("DeviceIcon defaults to frameless immersive style and DevicesCenter falls back cleanly on error", () => {
+  const iconTsx = fs.readFileSync(new URL("../src/components/DeviceIcon.tsx", import.meta.url), "utf8");
+  const pickerTsx = fs.readFileSync(new URL("../src/components/DeviceIconPickerModal.tsx", import.meta.url), "utf8");
+  const indexCss = fs.readFileSync(new URL("../src/index.css", import.meta.url), "utf8");
+  const centerCss = fs.readFileSync(new URL("../src/pages/DevicesCenter.css", import.meta.url), "utf8");
+  const centerTsx = fs.readFileSync(new URL("../src/pages/DevicesCenter.tsx", import.meta.url), "utf8");
+
+  assert.match(iconTsx, /framed\s*=\s*false/);
+  // A failed image must flip the error state, not merely declare it.
+  assert.match(iconTsx, /onError=\{\(\) => \{\s*setFailedUrl\(normalized\);\s*onError\?\.\(\);\s*\}\}/);
+  assert.match(iconTsx, /fallback != null \? <>\{fallback\}<\/> : null/);
+  assert.match(indexCss, /\.pg-device-icon\s*\{[\s\S]*background:\s*transparent/);
+  assert.match(centerCss, /\.device-icon\.has-real-icon\s*\{[\s\S]*background:\s*transparent[\s\S]*border-color:\s*transparent/);
+  assert.match(centerTsx, /has-real-icon/);
+  assert.match(centerTsx, /<DeviceIcon\b[\s\S]*?onError=\{\(\) => \{\s*if \(candidateIconUrl\) setFailedIconUrl\(candidateIconUrl\);\s*\}\}/);
+  assert.match(centerTsx, /failedIconUrl !== candidateIconUrl/);
+  assert.match(centerTsx, /DeviceIconPickerModal/);
+  assert.match(pickerTsx, /getDeviceIconCatalog/);
+  assert.match(pickerTsx, /setDeviceIconOverride/);
+  assert.match(pickerTsx, /deleteDeviceIconOverride/);
+  assert.match(pickerTsx, /importDeviceIconUrl/);
+  assert.match(pickerTsx, /uploadDeviceIcon/);
+  assert.match(pickerTsx, /listCustomDeviceIcons/);
+
+  for (const good of [
+    "/api/devices/icon/4456",
+    "/api/devices/icon/4456?engine=2",
+    "/api/devices/icon/ui/1ec20a87-b6e0-74f4-6a7b-b85bd507200e",
+    "/api/devices/icon/app/flaresolverr",
+    "/api/devices/icon/app/adguard-home",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.png",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.webp",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.jpg",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.gif",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.ico",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.svg",
+  ]) {
+    assert.equal(isSafeDeviceIconUrl(good), true, good);
+  }
+  for (const bad of [
+    "",
+    "https://static.ui.com/fingerprint/0/4456_101x101.png",
+    "javascript:alert(1)",
+    "data:image/png;base64,abc",
+    "/api/devices/icon/ui/INVALID-UUID",
+    "/api/devices/icon/app/foo..bar",
+    "/api/devices/icon/app/UpperCase",
+    "/api/devices/icon/0",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.html",
+    "/api/devices/icon/custom/0123456789ABCDEF0123456789ABCDEF.png",
+    "/api/devices/icon/custom/short.png",
+    "/api/devices/icon/custom/0123456789abcdef0123456789abcdef.png?x=1",
+    "/api/devices/icon/custom/../0123456789abcdef0123456789abcdef.png",
+  ]) {
+    assert.equal(isSafeDeviceIconUrl(bad), false, bad);
+  }
+});
+
+test("device icons next to a visible name are decorative for screen readers", () => {
+  for (const file of ["pages/Connections", "pages/TrafficDashboard", "pages/DnsManager", "pages/DevicesCenter", "components/ConnectionInspectorDrawer"]) {
+    const tsx = fs.readFileSync(new URL(`../src/${file}.tsx`, import.meta.url), "utf8");
+    const icons = tsx.split(/<DeviceIcon\s/).slice(1);
+    assert.ok(icons.length > 0, file);
+    for (const icon of icons) assert.match(icon.slice(0, icon.indexOf("/>")), /\balt=""/, file);
+  }
+  // In the picker, only an imported icon has no visible name of its own.
+  const picker = fs.readFileSync(new URL("../src/components/DeviceIconPickerModal.tsx", import.meta.url), "utf8");
+  const alts = picker.split(/<DeviceIcon\s/).slice(1).map((icon) => icon.match(/\balt=(""|\{[^}]*\})/)?.[1]);
+  assert.deepEqual(alts, ['""', "{item.file}", '""', '""']);
+});
+
+test("icon picker blocks actions while deleting and never shows another source's icons", () => {
+  const picker = fs.readFileSync(new URL("../src/components/DeviceIconPickerModal.tsx", import.meta.url), "utf8");
+  assert.match(picker, /const busyAction = [^;]*Boolean\(deletingFile\)/);
+  assert.match(picker, /if \(!busyAction\) onClose\(\)/);
+  // A delete that finishes after the modal moved to another device keeps that device's selection.
+  assert.match(picker, /openSeq\.current\+\+;\s*if \(!device\) return;/);
+  const remove = picker.slice(picker.indexOf("async function handleDeleteCustom"), picker.indexOf("async function handleSave"));
+  assert.match(remove, /const seq = openSeq\.current;[\s\S]*await api\.deleteCustomDeviceIcon/);
+  assert.match(remove, /if \(seq === openSeq\.current\) \{\s*setSelectedUrl\(/);
+  assert.match(remove, /if \(seq === openSeq\.current\) \{\s*setError\(/);
+  // Displayed items belong to the tab they were requested for.
+  assert.match(picker, /setCatalog\(res\);\s*setCatalogSource\(tab\);/);
+  assert.match(picker, /const items = catalogSource === tab \? /);
+  assert.match(picker, /catalogPending && items\.length === 0/);
+});
+
+test("icon override targets require the identifying fields of their kind", () => {
+  const types = fs.readFileSync(new URL("../src/types/index.ts", import.meta.url), "utf8");
+  assert.match(types, /DeviceIconOverrideTarget =\s*\| \{ kind: "device"; ip: string \}\s*\| \{ kind: "container"; container_host: string; container_name: string \};/);
 });

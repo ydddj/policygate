@@ -102,6 +102,7 @@ type Supervisor struct {
 	lastApply                 *LastApplyStatus
 	versionInfo               SingBoxVersionInfo
 	certManager               *CertManager
+	fallback                  *FallbackController
 	lkgMetaWriteFn            func(metaPath string, raw []byte, generation, appliedAt, certGen string, watchCfg *CertWatchConfig) error
 }
 
@@ -118,6 +119,7 @@ func NewSupervisor(cfg Config, logs *LogBuffer, dataplane *DataplaneHook) *Super
 		},
 	}
 	sup.certManager = NewCertManager(sup)
+	sup.fallback = NewFallbackController(logs)
 	return sup
 }
 
@@ -150,6 +152,7 @@ func (s *Supervisor) Initialize(ctx context.Context) error {
 	} else {
 		s.commitLoadedMetadata(false)
 	}
+	s.reconfigureFallback(false)
 	return nil
 }
 
@@ -299,18 +302,14 @@ func (s *Supervisor) Start() error {
 			return err
 		}
 	}
-	if err := s.spawnLockedStart(s.lifecycle, safePath); err != nil {
+	if err := s.spawnLockedStart(s.lifecycle, safePath, true); err != nil {
 		return err
 	}
-	if degraded {
-		s.commitAppliedMetadata("", "", false)
-	} else {
-		s.commitLoadedMetadata(false)
-	}
+	s.reconfigureFallback(false)
 	return nil
 }
 
-func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error {
+func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string, commitOnStart bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -367,6 +366,10 @@ func (s *Supervisor) spawnLockedStart(ctx context.Context, cfgPath string) error
 	s.runningManagedUsers = launchUsers
 	s.runningConfigSHA256 = launchSHA
 	s.startedAt = time.Now()
+	// Publish startup metadata with the PID. Apply candidates must pass probes first.
+	if commitOnStart {
+		s.commitLoadedMetadataLocked(false)
+	}
 	s.mu.Unlock()
 
 	s.logs.Append("agent", "info", fmt.Sprintf("started sing-box (pid=%d, config=%s)", pid, cfgPath))
@@ -486,7 +489,7 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 	s.mu.Unlock()
 	s.setManagedPause(true)
 	defer s.setManagedPause(false)
-	safePath, degraded, err := s.enforceRevocationGuardOnPath(path)
+	safePath, _, err := s.enforceRevocationGuardOnPath(path)
 	if err != nil {
 		s.logs.Append("agent", "error", fmt.Sprintf("restart blocked by revocation guard: %v", err))
 		return
@@ -495,15 +498,11 @@ func (s *Supervisor) restartGeneration(generation uint64) {
 		s.logs.Append("agent", "error", fmt.Sprintf("failed to reload restart config: %v", err))
 		return
 	}
-	if err := s.spawnLockedStart(s.lifecycle, safePath); err != nil {
+	if err := s.spawnLockedStart(s.lifecycle, safePath, true); err != nil {
 		s.logs.Append("agent", "error", fmt.Sprintf("failed to restart sing-box: %v", err))
 		return
 	}
-	if degraded {
-		s.commitAppliedMetadata("", "", false)
-	} else {
-		s.commitLoadedMetadata(false)
-	}
+	s.reconfigureFallback(false)
 }
 
 // stopCurrent requires applyMu. watchChild publishes the exit before closing doneCh.
@@ -551,6 +550,9 @@ func (s *Supervisor) BeginShutdown() {
 
 func (s *Supervisor) Shutdown(_ context.Context) {
 	s.BeginShutdown()
+	if s.fallback != nil {
+		s.fallback.Stop()
+	}
 	if s.certManager != nil {
 		s.certManager.WaitWatcherStopped()
 	}
@@ -727,4 +729,36 @@ func (s *Supervisor) CurrentPID() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pid
+}
+
+func (s *Supervisor) reconfigureFallback(resetForNewConfig bool) {
+	if s.fallback == nil {
+		return
+	}
+	s.mu.Lock()
+	activePath := s.activePath
+	activeSHA := s.activeSHA256
+	clashInfo := s.clashInfo
+	s.mu.Unlock()
+
+	if activePath != s.cfg.ConfigPath {
+		s.fallback.Apply(s.lifecycle, nil, activeSHA, clashInfo, false)
+		return
+	}
+	spec := loadFallbackSpec(s.cfg.FallbackSpecPath(), activeSHA)
+	s.fallback.Apply(s.lifecycle, spec, activeSHA, clashInfo, resetForNewConfig)
+}
+
+func (s *Supervisor) FallbackStatus() FallbackStatusSnapshot {
+	if s.fallback == nil {
+		return FallbackStatusSnapshot{Enabled: false, Reason: "controller_uninitialized", Groups: []FallbackGroupStatus{}}
+	}
+	return s.fallback.StatusSnapshot()
+}
+
+func (s *Supervisor) ResumeFallback(ctx context.Context, groupTag string) (int, error) {
+	if s.fallback == nil {
+		return 0, errors.New("fallback controller not initialized")
+	}
+	return s.fallback.Resume(ctx, groupTag)
 }

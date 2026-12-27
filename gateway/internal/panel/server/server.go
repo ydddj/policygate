@@ -108,6 +108,7 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	live := &runtime.Service{Manager: drivers, Kernel: kernel}
 	live.Register(m)
 	registry := devices.New(state)
+	registry.RegisterIcons(m)
 	monitors := &vps.Service{State: state}
 	monitors.Register(m)
 	collector, err := traffic.New(state, registry, monitors, idx)
@@ -116,7 +117,14 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	}
 	collector.Register(m)
 	live.ConnectionsClosed = collector.ConnectionsClosed
-	resolver := &dns.Manager{Manager: drivers, DeviceSnapshot: func() func(string) (string, string) { return registry.Snapshot().Resolve }}
+	resolver := &dns.Manager{
+		Manager:        drivers,
+		DeviceSnapshot: func() func(string) (string, string) { return registry.Snapshot().Resolve },
+		DeviceLookup: func() (func(string) (string, string), func(string) string) {
+			snap := registry.Snapshot()
+			return snap.Resolve, snap.IconURL
+		},
+	}
 	resolver.Register(m)
 	prefs := &settings.Service{Devices: registry, Reconnect: collector.Reconnect, Manager: drivers, Kernel: kernel, AGHConfigured: func() bool { return resolver.URL() != "" }}
 	prefs.Register(m)
@@ -159,7 +167,19 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	center.Register(m)
 	alerts := notify.New(state)
 	alerts.Register(m)
-	snapshots := &backup.Service{State: state, Version: gateway.Version, Begin: pub.BeginRestore, PauseFuses: monitors.PauseFuses, ReloadNotifications: alerts.Reload, Reconnect: collector.Reconnect}
+	snapshots := &backup.Service{
+		State:               state,
+		Version:             gateway.Version,
+		Begin:               pub.BeginRestore,
+		PauseFuses:          monitors.PauseFuses,
+		ReloadNotifications: alerts.Reload,
+		Reconnect:           collector.Reconnect,
+		ClearDevices: func() {
+			registry.Clear()
+			registry.ClearIkuai()
+			registry.ClearOpenWrt()
+		},
+	}
 	snapshots.Register(m)
 	updater := &sysupdate.Service{
 		State:          state,
@@ -223,8 +243,15 @@ func Open(cfg config.Settings, st *store.PolicyStore, rt *config.RuntimeSettings
 	}
 	p.launch(func() {
 		loop(ctx, 3*time.Second, 10*time.Minute, func() {
-			registry.Sync(ctx, false)
-			registry.SyncIkuai(ctx, false)
+			for _, fn := range []func(context.Context){
+				func(c context.Context) { registry.Sync(c, false) },
+				func(c context.Context) { registry.SyncIkuai(c, false) },
+				func(c context.Context) { registry.SyncOpenWrt(c, false) },
+			} {
+				syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Second)
+				fn(syncCtx)
+				syncCancel()
+			}
 		})
 	})
 	if cfg.VPSAutoRefresh {
