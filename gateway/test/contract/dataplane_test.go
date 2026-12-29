@@ -348,9 +348,23 @@ ip() {
       fi
       echo "3: transit0 inet 192.0.2.2/24 scope global transit0"
       return 0 ;;
-    *)
+    "link show transit0")
+      n=0
+      [ -f "$STATE_DIR/link_show_n" ] && n="$(cat "$STATE_DIR/link_show_n")"
+      n=$((n + 1))
+      printf '%s\n' "$n" > "$STATE_DIR/link_show_n"
+      if [ "$n" -le "${FAIL_LINK_SHOW:-0}" ]; then
+        echo "Device \"transit0\" does not exist." >&2
+        return 1
+      fi
       echo "IP:$*" >&3
       return 0 ;;
+    "-4 rule add "*|"-6 rule add "*|"-4 route replace local default dev lo table 100"|"-6 route replace local default dev lo table 100")
+      echo "IP:$*" >&3
+      return 0 ;;
+    *)
+      echo "UNEXPECTED_IP:$*" >&2
+      return 99 ;;
   esac
 }
 nft() {
@@ -456,6 +470,48 @@ nft() {
 		}
 	})
 
+	t.Run("transient link show failure retries and succeeds", func(t *testing.T) {
+		state := t.TempDir()
+		out, err := runDataplaneWithStubs(t, "apply", stubs,
+			"STATE_DIR="+state,
+			"FAIL_LINK_SHOW=2",
+			"GATEWAY_PBR_READY_RETRIES=5",
+			"GATEWAY_PBR_READY_INTERVAL=1",
+			"GATEWAY_NETWORK_MODE=pbr_return",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+		)
+		if err != nil {
+			t.Fatalf("expected link show retry success, got %v\n%s", err, out)
+		}
+		if got := strings.Count(out, "SLEEP:1"); got != 2 {
+			t.Fatalf("expected 2 sleeps while waiting for transit link, got %d:\n%s", got, out)
+		}
+		if !strings.Contains(out, "IP:link show transit0") || !strings.Contains(out, "IP:-4 route replace default via 192.0.2.1 dev transit0 table 90") {
+			t.Fatalf("expected link show and PBR route replace after retry, got:\n%s", out)
+		}
+	})
+
+	t.Run("link show retries exhausted fails closed", func(t *testing.T) {
+		state := t.TempDir()
+		out, err := runDataplaneWithStubs(t, "apply", stubs,
+			"STATE_DIR="+state,
+			"FAIL_LINK_SHOW=99",
+			"GATEWAY_PBR_READY_RETRIES=2",
+			"GATEWAY_PBR_READY_INTERVAL=1",
+			"GATEWAY_NETWORK_MODE=pbr_return",
+			"GATEWAY_PROXY_ENGINE=tproxy",
+		)
+		if err == nil {
+			t.Fatalf("expected fail-closed non-zero exit when transit link never appears, got:\n%s", out)
+		}
+		if !strings.Contains(out, "transit interface 'transit0' not found") {
+			t.Fatalf("expected missing transit interface error, got:\n%s", out)
+		}
+		if got := strings.Count(out, "SLEEP:1"); got != 2 {
+			t.Fatalf("expected 2 sleeps before failing closed, got %d:\n%s", got, out)
+		}
+	})
+
 	t.Run("retries=0 fails immediately without sleep", func(t *testing.T) {
 		state := t.TempDir()
 		out, err := runDataplaneWithStubs(t, "apply", stubs,
@@ -502,11 +558,17 @@ ip() {
       echo "IP:$*" >&3
       echo "No such process" >&2
       return 1 ;;
-    "link show tun0")
-      [ "${HAS_TUN_LINK:-1}" = "1" ] && return 0 || return 1 ;;
-    *)
+    "link show transit0"|"link show lan0")
       echo "IP:$*" >&3
       return 0 ;;
+    "link show tun0")
+      [ "${HAS_TUN_LINK:-1}" = "1" ] && return 0 || return 1 ;;
+    "-4 rule add "*|"-6 rule add "*|"-4 route replace "*|"-6 route replace "*)
+      echo "IP:$*" >&3
+      return 0 ;;
+    *)
+      echo "UNEXPECTED_IP:$*" >&2
+      return 99 ;;
   esac
 }
 nft() {

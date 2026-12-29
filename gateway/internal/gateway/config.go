@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -112,7 +113,8 @@ func LoadConfig() Config {
 
 	dataplaneWatchInterval := defaultDataplaneWatchInterval
 	if raw := strings.TrimSpace(os.Getenv("GATEWAY_DATAPLANE_WATCH_INTERVAL_SEC")); raw != "" {
-		if sec, err := strconv.Atoi(raw); err == nil && sec >= 0 {
+		const maxDataplaneWatchIntervalSec = math.MaxInt64 / int64(time.Second)
+		if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec >= 0 && sec <= maxDataplaneWatchIntervalSec {
 			dataplaneWatchInterval = time.Duration(sec) * time.Second
 		}
 	}
