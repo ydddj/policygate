@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
   buildStableItemKeys,
   classifyLatencyBucket,
   computeDragPreviewOrder,
   computeSpotlightCoords,
+  deriveControlChannelBridge,
+  deriveMonitorChannelBridge,
   FINE_HOVER_MEDIA_QUERY,
   formatArtifactBytes,
   formatArtifactDeltaBytes,
@@ -17,6 +20,8 @@ import {
   hasTrendPointTraffic,
   isGatewayWarnOrError,
   moveItemByStep,
+  parseEffectiveUrlPort,
+  parseListenPort,
   REDUCED_MOTION_MEDIA_QUERY,
   reorderItemsByKeyOrder,
   reorderList,
@@ -259,4 +264,142 @@ test("formatRuntimeGroupTypeLabel maps smart groups consistently across runtime 
   assert.equal(formatRuntimeGroupTypeLabel("selector", "fallback"), "故障转移");
   assert.equal(formatRuntimeGroupTypeLabel("selector", "urltest"), "自动测速");
   assert.equal(formatRuntimeGroupTypeLabel("selector"), "手动选择");
+});
+
+test("gateway connection bridge derivation stays deterministic across UDS/HTTP/HTTPS/SSH and port forwarding", () => {
+  // Port parsing helpers
+  assert.deepEqual(parseEffectiveUrlPort("http://127.0.0.1:19095"), { protocol: "http", port: 19095 });
+  assert.deepEqual(parseEffectiveUrlPort("https://gw.example.test"), { protocol: "https", port: 443 });
+  assert.deepEqual(parseEffectiveUrlPort("http://gw.example.test"), { protocol: "http", port: 80 });
+  assert.deepEqual(parseEffectiveUrlPort(""), { protocol: null, port: null });
+  assert.deepEqual(parseEffectiveUrlPort("ftp://gw.example.test:21"), { protocol: null, port: null });
+  assert.deepEqual(parseEffectiveUrlPort("https://gw.example.test:99999"), { protocol: "https", port: null });
+
+  assert.equal(parseListenPort("127.0.0.1:9095"), 9095);
+  assert.equal(parseListenPort("0.0.0.0:9095"), 9095);
+  assert.equal(parseListenPort("[::1]:9095"), 9095);
+  assert.equal(parseListenPort(":9095"), 9095);
+  assert.equal(parseListenPort("::1"), null);
+  assert.equal(parseListenPort("127.0.0.1:0"), null);
+  assert.equal(parseListenPort("127.0.0.1:70000"), null);
+  assert.equal(parseListenPort("no-port"), null);
+
+  // Row 1: Control / publish channel
+  assert.deepEqual(
+    deriveControlChannelBridge({ gatewayDriver: "native_agent", httpControl: false, gatewayCtlUrl: "" }),
+    { label: "Unix Socket", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "https://gw.example.test:9096",
+    }),
+    { label: "HTTPS", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "http://127.0.0.1:9096",
+    }),
+    { label: "HTTP", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "",
+    }),
+    { label: "未配置", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "native_agent",
+      httpControl: true,
+      gatewayCtlUrl: "not-a-valid-url",
+    }),
+    { label: "未配置", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveControlChannelBridge({
+      gatewayDriver: "legacy_ssh",
+      httpControl: false,
+      gatewayCtlUrl: "https://gw.example.test",
+    }),
+    { label: "SSH", forwarded: false }
+  );
+
+  // Row 2: Real-time monitor channel
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "http://127.0.0.1:19095", clashApiListen: "127.0.0.1:9095" }),
+    { label: "端口转发", forwarded: true }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "https://gw.example.test", clashApiListen: "127.0.0.1:9095" }),
+    { label: "端口转发", forwarded: true }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "http://host.docker.internal:9095", clashApiListen: "127.0.0.1:9095" }),
+    { label: "HTTP", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "https://gw.example.test:9095", clashApiListen: "[::]:9095" }),
+    { label: "HTTPS", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "http://127.0.0.1:19095", clashApiListen: "" }),
+    { label: "HTTP", forwarded: false }
+  );
+  assert.deepEqual(
+    deriveMonitorChannelBridge({ gatewayApiUrl: "   ", clashApiListen: "127.0.0.1:9095" }),
+    { label: "未配置", forwarded: false }
+  );
+});
+
+test("PR #44 polish contracts stay intact across GatewayOverlayPanel, SystemSettings, and RemoteAccessCard", () => {
+  const overlaySrc = fs.readFileSync(
+    new URL("../src/components/GatewayOverlayPanel.tsx", import.meta.url),
+    "utf8"
+  );
+  const settingsSrc = fs.readFileSync(
+    new URL("../src/pages/SystemSettings.tsx", import.meta.url),
+    "utf8"
+  );
+  const raSrc = fs.readFileSync(
+    new URL("../src/components/RemoteAccessCard.tsx", import.meta.url),
+    "utf8"
+  );
+
+  // 1. Single 「保存网关模板」 button lives in the eyebrow row before the collapsible drawer
+  const saveClickMatches = overlaySrc.match(/onClick=\{\(\) => void onSaveOverlay\(\)\}/g) || [];
+  assert.equal(saveClickMatches.length, 1, "GatewayOverlayPanel should expose one unified save-template button");
+  const eyebrowIdx = overlaySrc.indexOf('className="pg-v3-eyebrow"');
+  const saveClickIdx = overlaySrc.indexOf("onClick={() => void onSaveOverlay()}");
+  const drawerIdx = overlaySrc.indexOf("{showAdvanced && (");
+  assert.ok(
+    eyebrowIdx > 0 && saveClickIdx > eyebrowIdx && drawerIdx > saveClickIdx,
+    "Save-template button must remain visible in the eyebrow row when port drawer is collapsed"
+  );
+
+  // 2. No hover:underline on action buttons; mixed toggle uses pg-inline-action
+  assert.equal(overlaySrc.includes("hover:underline"), false);
+  assert.equal(settingsSrc.includes("hover:underline"), false);
+  assert.equal(raSrc.includes("hover:underline"), false);
+  assert.ok(overlaySrc.includes("pg-inline-action"), "Mixed loopback inline toggle should use pg-inline-action");
+
+  // 3. SystemSettings header divider hides on narrow viewports & preserves deployment-arch-pill
+  assert.ok(
+    settingsSrc.includes('className="hidden sm:inline-block w-px h-3 shrink-0"'),
+    "Card 2 header divider must hide on mobile viewports"
+  );
+  assert.ok(settingsSrc.includes('data-testid="deployment-arch-pill"'));
+
+  // 4. RemoteAccessCard hides the staging log toggle while forced-expanded by stagingNeedsAttention
+  assert.ok(
+    raSrc.includes("{!stagingNeedsAttention && ("),
+    "Staging log toggle button must be omitted when forced expanded by active backoff or circuit breaker"
+  );
+  const acmeTestIds = raSrc.match(/data-testid="ra-acme-[^"]+"/g) || [];
+  assert.equal(acmeTestIds.length, 24, "All 24 ra-acme-* data-testid attributes must remain intact");
 });
