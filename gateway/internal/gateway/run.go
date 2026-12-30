@@ -19,7 +19,7 @@ import (
 )
 
 // Version can be overridden at build time via -ldflags "-X main.version=...".
-var Version = "2.4.0"
+var Version = "2.4.1"
 
 type cliMode int
 
@@ -182,6 +182,7 @@ func runContext(signals context.Context, args []string, stdout, stderr io.Writer
 	if sup.certManager != nil {
 		sup.certManager.StartWatcher()
 	}
+	sup.StartDataplaneWatcher()
 
 	srv := NewServer(cfg, sup, logs, dataplane, Version)
 
