@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -746,6 +747,116 @@ func TestPreSniffDedicatedInboundBypass(t *testing.T) {
 	})
 }
 
+func TestSingboxRoutePreviewMatchesRender(t *testing.T) {
+	type dict = map[string]any
+	input := dict{
+		"compat": "1.14",
+		"overlay": dict{
+			"inbounds": []dict{{"type": "mixed", "tag": "entry", "sniff": true}},
+			"route_prepend_rules": []dict{
+				{"domain": "example.org", "outbound": "absent"},
+				{"domain": "example.org", "outbound": direct},
+				{"action": "hijack-dns", "protocol": "dns"},
+			},
+		},
+		"config": dict{
+			"settings": dict{"bittorrent_direct": true, "block_quic": true},
+			"route": dict{"final": direct, "rules": []dict{
+				{"outbound": "absent", "domain": "example.org"},
+				{"domain": "example.org", "action": "reject"},
+				{"ip_is_private": true, "outbound": direct},
+			}},
+			"client_routes": []dict{{"match": dict{"source_hostname": []string{"fixture"}}, "to": "REJECT"}},
+			"rules": []dict{
+				{"type": "geosite", "category": "sample", "outbound": "absent"},
+				{"type": "inline", "tag": "docs", "domain": []string{"example.org"}, "outbound": "REJECT"},
+			},
+			"final": "GLOBAL",
+		},
+		"remote_access": dict{"enabled": true, "cert_chain_path": "fixture", "cert_key_path": "fixture", "endpoints": []dict{
+			{"protocol": "trojan", "tag": "ra-fixture", "bind_address": "192.0.2.1", "listen_port": 443, "users": []dict{{"name": "fixture", "secret": "fixture"}}},
+		}},
+	}
+	check := func() SingboxRoutePreview {
+		t.Helper()
+		raw, _ := json.Marshal(input)
+		got, err := BuildSingboxRoutePreview(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := json.Marshal(input); !bytes.Equal(raw, after) {
+			t.Fatal("preview mutated input")
+		}
+		published, err := Render(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct{ Content string }
+		var doc struct {
+			Route struct {
+				Rules []dict
+				Sets  []dict `json:"rule_set"`
+				Final string
+			}
+		}
+		if json.Unmarshal(published, &result) != nil || json.Unmarshal([]byte(result.Content), &doc) != nil {
+			t.Fatal("invalid render")
+		}
+		if got.Final != "GLOBAL" || got.Final != doc.Route.Final || len(got.Rules) != len(doc.Route.Rules) || len(got.RuleSets) != len(doc.Route.Sets) || got.Geosite["geosite-sample"] != "sample" {
+			t.Fatal(got)
+		}
+		for i, rule := range doc.Route.Rules {
+			if !reflect.DeepEqual(rule, got.Rules[i].Rule) {
+				t.Fatalf("rule %d differs", i)
+			}
+		}
+		for _, def := range doc.Route.Sets {
+			if !reflect.DeepEqual(def, got.RuleSets[def["tag"].(string)]) {
+				t.Fatal("definition differs")
+			}
+		}
+		return got
+	}
+	got := check()
+	kinds := strings.Fields("remote_access_acl remote_access_acl remote_access_acl overlay_prepend native_route builtin_sniff builtin_private builtin_clash_mode builtin_clash_mode builtin_bt overlay_prepend native_route builtin_quic builtin_quic client_route panel_route")
+	if len(got.Rules) != len(kinds) {
+		t.Fatal(got.Rules)
+	}
+	for i, r := range got.Rules {
+		source, index := "builtin", -1
+		switch i {
+		case 3:
+			source, index = "overlay", 2
+		case 4:
+			source, index = "native", 2
+		case 10:
+			source, index = "overlay", 1
+		case 11:
+			source, index = "native", 1
+		case 15:
+			source, index = "panel", 1
+		}
+		if r.Kind != kinds[i] || r.Source != source || r.SourceIndex != index {
+			t.Fatal(i, r)
+		}
+	}
+	if got.Rules[15].Rule["action"] != "reject" {
+		t.Fatal("missing panel reject normalization")
+	}
+	delete(input, "remote_access")
+	delete(input["config"].(dict), "settings")
+	// Legacy inbound adaptation inserts sniff after the DNS guard.
+	if got := check(); got.Rules[1].Kind != "builtin_sniff" {
+		t.Fatal(got.Rules)
+	}
+	input["compat"] = "1.12"
+	for _, r := range check().Rules {
+		if r.Kind == "client_route" || r.Kind == "builtin_sniff" {
+			t.Fatal("unexpected legacy rule", r)
+		}
+	}
+}
+
 func TestSOCKS5MultiTargetExportAndSafety(t *testing.T) {
 	type fields = map[string]any
 	proxies := []fields{
@@ -993,6 +1104,236 @@ func TestSurgeWireGuardMultilineSections(t *testing.T) {
 		}
 		if strings.Contains(out, "[skipped:") || strings.Contains(out, "\r") {
 			t.Fatalf("unexpected skipped line or CR in Surge output:\n%q", out)
+		}
+	})
+}
+
+func TestRemoteAccessAnyTLS(t *testing.T) {
+	t.Run("server inbound on sing-box 1.12+", func(t *testing.T) {
+		req := `{
+			"compat": {"semver": "1.12.25", "tags_known": true, "tags": []},
+			"overlay": {
+				"inbounds": [{"type": "tproxy", "tag": "tp", "listen": "::", "listen_port": 7893}]
+			},
+			"remote_access": {
+				"enabled": true,
+				"mode": "external",
+				"cert_chain_path": "/certs/external/cert.pem",
+				"cert_key_path": "/certs/external/key.pem",
+				"endpoints": [{
+					"tag": "ra-anytls",
+					"protocol": "anytls",
+					"listen_port": 4446,
+					"bind_address": "198.51.100.4",
+					"users": [{"name": "ra-u-tablet", "secret": "anytls-secret-0123456789"}],
+					"scope": "lan_only",
+					"allowed_ports": [443],
+					"lan_cidrs": ["192.0.2.0/24"]
+				}]
+			}
+		}`
+		raw, err := Render([]byte(req))
+		if err != nil {
+			t.Fatalf("render failed: %v", err)
+		}
+		var out struct {
+			Content string `json:"content"`
+			Meta    struct {
+				Degradations []map[string]any `json:"degradations"`
+			} `json:"meta"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Meta.Degradations) != 0 {
+			t.Fatalf("unexpected degradations on sing-box 1.12+: %v", out.Meta.Degradations)
+		}
+		var doc struct {
+			Inbounds []map[string]any `json:"inbounds"`
+			Route    struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal([]byte(out.Content), &doc); err != nil {
+			t.Fatal(err)
+		}
+		var ib map[string]any
+		for _, item := range doc.Inbounds {
+			if item["tag"] == "ra-anytls" {
+				ib = item
+				break
+			}
+		}
+		if ib == nil || ib["type"] != "anytls" || ib["listen"] != "198.51.100.4" || ib["listen_port"] != float64(4446) {
+			t.Fatalf("unexpected anytls inbound: %v", ib)
+		}
+		users, _ := ib["users"].([]any)
+		if len(users) != 1 {
+			t.Fatalf("expected 1 user, got %v", users)
+		}
+		u0, _ := users[0].(map[string]any)
+		if u0["name"] != "ra-u-tablet" || u0["password"] != "anytls-secret-0123456789" {
+			t.Fatalf("unexpected anytls user: %v", u0)
+		}
+		tlsObj, _ := ib["tls"].(map[string]any)
+		if tlsObj["enabled"] != true || tlsObj["certificate_path"] != "/certs/external/cert.pem" || tlsObj["key_path"] != "/certs/external/key.pem" {
+			t.Fatalf("unexpected anytls tls block: %v", tlsObj)
+		}
+		foundRule := false
+		for _, r := range doc.Route.Rules {
+			if inbs, ok := r["inbound"].([]any); ok {
+				for _, tag := range inbs {
+					if tag == "ra-anytls" {
+						foundRule = true
+						break
+					}
+				}
+			}
+		}
+		if !foundRule {
+			t.Fatalf("expected route ACL rules to reference ra-anytls")
+		}
+	})
+
+	t.Run("server inbound blocks with warning below sing-box 1.12.0-alpha.10", func(t *testing.T) {
+		for _, compatVal := range []string{
+			`{"semver": "1.11.15", "tags_known": true, "tags": []}`,
+			`{"semver": "1.12.0-alpha.9", "tags_known": true, "tags": []}`,
+			`"1.12.0-alpha.1"`,
+		} {
+			req := `{
+				"compat": ` + compatVal + `,
+				"overlay": {
+					"inbounds": [{"type": "tproxy", "tag": "tp", "listen": "::", "listen_port": 7893}]
+				},
+				"remote_access": {
+					"enabled": true,
+					"mode": "external",
+					"cert_chain_path": "/certs/external/cert.pem",
+					"cert_key_path": "/certs/external/key.pem",
+					"endpoints": [{
+						"tag": "ra-anytls",
+						"protocol": "anytls",
+						"listen_port": 4446,
+						"bind_address": "198.51.100.4",
+						"users": [{"name": "ra-u-tablet", "secret": "anytls-secret-0123456789"}],
+						"scope": "lan_only",
+						"lan_cidrs": ["192.0.2.0/24"]
+					}]
+				}
+			}`
+			raw, err := Render([]byte(req))
+			if err != nil {
+				t.Fatalf("render failed for compat %s: %v", compatVal, err)
+			}
+			var out struct {
+				Meta struct {
+					Degradations []struct {
+						CapabilityID string `json:"capability_id"`
+						Action       string `json:"action"`
+						Target       string `json:"target"`
+					} `json:"degradations"`
+				} `json:"meta"`
+			}
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			matched := false
+			for _, d := range out.Meta.Degradations {
+				if d.CapabilityID == "remote_access_anytls_version" && d.Action == "block_with_warning" && d.Target == "ra-anytls" {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("compat %s: expected remote_access_anytls_version block_with_warning, got %+v", compatVal, out.Meta.Degradations)
+			}
+		}
+
+		reqAlpha10 := `{
+			"compat": {"semver": "1.12.0-alpha.10", "tags_known": true, "tags": []},
+			"overlay": {
+				"inbounds": [{"type": "tproxy", "tag": "tp", "listen": "::", "listen_port": 7893}]
+			},
+			"remote_access": {
+				"enabled": true,
+				"mode": "external",
+				"cert_chain_path": "/certs/external/cert.pem",
+				"cert_key_path": "/certs/external/key.pem",
+				"endpoints": [{
+					"tag": "ra-anytls",
+					"protocol": "anytls",
+					"listen_port": 4446,
+					"bind_address": "198.51.100.4",
+					"users": [{"name": "ra-u-tablet", "secret": "anytls-secret-0123456789"}],
+					"scope": "lan_only",
+					"lan_cidrs": ["192.0.2.0/24"]
+				}]
+			}
+		}`
+		raw, err := Render([]byte(reqAlpha10))
+		if err != nil {
+			t.Fatalf("render failed for 1.12.0-alpha.10: %v", err)
+		}
+		var out struct {
+			Meta struct {
+				Degradations []map[string]any `json:"degradations"`
+			} `json:"meta"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Meta.Degradations) != 0 {
+			t.Fatalf("expected no degradations on 1.12.0-alpha.10, got %+v", out.Meta.Degradations)
+		}
+	})
+
+	t.Run("clash and surge client rendering", func(t *testing.T) {
+		ra := `{
+			"device": "tablet",
+			"fqdn": "home.example.test",
+			"endpoints": [{
+				"id": "home-anytls",
+				"protocol": "anytls",
+				"secret": "anytls-secret-0123456789",
+				"port": 4446,
+				"lan_cidrs": ["192.0.2.0/24"]
+			}]
+		}`
+		clashRaw, err := Render([]byte(`{"target":"clash","device":"tablet","remote_access":` + ra + `,"overlay":{"groups":[]}}`))
+		if err != nil {
+			t.Fatalf("clash render failed: %v", err)
+		}
+		var clashOut struct{ Content string }
+		if err := json.Unmarshal(clashRaw, &clashOut); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"name: 'Home-home-anytls'",
+			"type: 'anytls'",
+			"server: 'home.example.test'",
+			"port: 4446",
+			"password: 'anytls-secret-0123456789'",
+			"sni: 'home.example.test'",
+			"skip-cert-verify: false",
+			"udp: true",
+		} {
+			if !strings.Contains(clashOut.Content, want) {
+				t.Fatalf("clash output missing %q:\n%s", want, clashOut.Content)
+			}
+		}
+
+		surgeRaw, err := Render([]byte(`{"target":"surge","device":"tablet","remote_access":` + ra + `,"overlay":{"groups":[]}}`))
+		if err != nil {
+			t.Fatalf("surge render failed: %v", err)
+		}
+		var surgeOut struct{ Content string }
+		if err := json.Unmarshal(surgeRaw, &surgeOut); err != nil {
+			t.Fatal(err)
+		}
+		wantLine := "Home-home-anytls = anytls, home.example.test, 4446, password=anytls-secret-0123456789, sni=home.example.test, skip-cert-verify=false"
+		if !strings.Contains(surgeOut.Content, wantLine) {
+			t.Fatalf("surge output missing %q:\n%s", wantLine, surgeOut.Content)
 		}
 	})
 }

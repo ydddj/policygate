@@ -27,6 +27,10 @@ func (j *job) resolveSingbox() map[string]string {
 			j.degrade("socks_tls", "omit_safely", n.s("tag"), "sing-box 原生 socks 出站不支持 TLS，已跳过节点 "+n.s("tag"))
 			continue
 		}
+		if n.low("type") == "snell" {
+			j.degrade("snell_outbound", "omit_safely", n.s("tag"), "sing-box 不支持 Surge Snell 协议，已跳过节点 "+n.s("tag"))
+			continue
+		}
 		n.del("_tls_pin_sha256")
 		active = append(active, n)
 	}
@@ -194,6 +198,10 @@ func isDedicatedInboundBypass(r obj, excluded set) bool {
 }
 
 func (j job) singbox(version any, ra, ts obj) obj {
+	return j.buildSingbox(version, ra, ts, nil)
+}
+
+func (j job) buildSingbox(version any, ra, ts obj, origins routeOrigins) obj {
 	c := compatibility(version)
 	outbound := j.outbounds()
 	valid := names(tags(outbound)...)
@@ -283,12 +291,12 @@ func (j job) singbox(version any, ra, ts obj) obj {
 	}
 	rules = j.ensureSniff(rules)
 	rules = append(rules,
-		newObj("ip_is_private", true, "outbound", direct),
-		newObj("clash_mode", "direct", "outbound", direct),
-		newObj("clash_mode", "global", "outbound", "GLOBAL"),
+		origins.builtin("builtin_private", newObj("ip_is_private", true, "outbound", direct)),
+		origins.builtin("builtin_clash_mode", newObj("clash_mode", "direct", "outbound", direct)),
+		origins.builtin("builtin_clash_mode", newObj("clash_mode", "global", "outbound", "GLOBAL")),
 	)
 	if j.cfg.sub("settings").yes("bittorrent_direct") {
-		rules = append(rules, newObj("protocol", "bittorrent", "outbound", direct))
+		rules = append(rules, origins.builtin("builtin_bt", newObj("protocol", "bittorrent", "outbound", direct)))
 	}
 	rules = append(rules, policy...)
 	if j.cfg.sub("settings").yes("block_quic") {
@@ -296,15 +304,21 @@ func (j job) singbox(version any, ra, ts obj) obj {
 		// post-quantum QUIC handshakes that evade sniffing still fall back to TCP,
 		// while keeping private/direct and user-prepended overrides ahead of it.
 		rules = append(rules,
-			newObj("protocol", "quic", "action", "reject"),
-			newObj("network", "udp", "port", 443, "action", "reject"),
+			origins.builtin("builtin_quic", newObj("protocol", "quic", "action", "reject")),
+			origins.builtin("builtin_quic", newObj("network", "udp", "port", 443, "action", "reject")),
 		)
 	}
 	clients, neighbor := j.clientRoutes(c, valid)
+	for _, rule := range clients {
+		origins.builtin("client_route", rule)
+	}
 	rules = append(rules, clients...)
-	for _, r := range j.cfg.objects("rules") {
+	for i, r := range j.cfg.objects("rules") {
 		out := r.s("outbound")
 		match := newObj()
+		if origins != nil {
+			origins[match] = RouteRule{Source: "panel", SourceIndex: i, Kind: "panel_route"}
+		}
 		if r.s("type") != "advanced" {
 			match.set("rule_set", ruleTag(r))
 		}
@@ -322,10 +336,15 @@ func (j job) singbox(version any, ra, ts obj) obj {
 			rules = append(rules, match.set("outbound", out))
 		}
 	}
-	defined := names(tags(sets)...)
-	checkReferences(rules, defined)
-	checkReferences(dnsRules, defined)
-	resolver := resolveDNS(servers, route, dns, outbound)
+	var resolver any
+	if origins == nil {
+		// Draft previews can retain unresolved references as unknown predicates.
+		// DNS bootstrap validation is only needed for a complete configuration.
+		defined := names(tags(sets)...)
+		checkReferences(rules, defined)
+		checkReferences(dnsRules, defined)
+		resolver = resolveDNS(servers, route, dns, outbound)
+	}
 	d := newObj("servers", entries, "rules", dnsRules, "strategy", dns.or("strategy", "ipv4_only"))
 	final := dns.or("final", resolverTag(resolver))
 	if final == "" && len(servers.keys) > 0 {
