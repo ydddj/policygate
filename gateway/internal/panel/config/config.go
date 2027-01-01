@@ -22,16 +22,17 @@ type Agent struct {
 }
 
 type Settings struct {
-	Embedded                                                               bool
-	DataDir, SecretsDir, FrontendDistDir, AGHEnvPath, UnifiEnvPath, IkuaiEnvPath, OpenWrtEnvPath string
-	AdminToken, LegacySubPrefix, Listen                                    string
-	MihomoBin, SingBoxBin                                                  string
-	IPTVMSD, IPTVSourceURL, IPTVPlaylistName                               string
-	AutoWarmupRulesets, RulesetAutoRefresh, VPSAutoRefresh, SubAutoRefresh bool
-	DDNSAutoSync, ACMEAutoRenew, TrafficCollectorEnabled                   bool
-	RulesetRefreshTime, GithubProxyPrefix                                  string
-	SubscriptionAllowPrivateCIDRs                                          []netip.Prefix
-	GatewayCtlTokenFile, MomoAPIURL                                        string
+	Embedded                                                                                                  bool
+	DataDir, SecretsDir, FrontendDistDir, AGHEnvPath, UnifiEnvPath, IkuaiEnvPath, OpenWrtEnvPath, ASUSEnvPath string
+	AdminToken, LegacySubPrefix, Listen                                                                       string
+	MihomoBin, SingBoxBin                                                                                     string
+	IPTVMSD, IPTVSourceURL, IPTVPlaylistName                                                                  string
+	AutoWarmupRulesets, RulesetAutoRefresh, VPSAutoRefresh, SubAutoRefresh                                    bool
+	DDNSAutoSync, ACMEAutoRenew, TrafficCollectorEnabled                                                      bool
+	SysUpdateKernelEnabled                                                                                    bool
+	RulesetRefreshTime, GithubProxyPrefix                                                                     string
+	SubscriptionAllowPrivateCIDRs                                                                             []netip.Prefix
+	GatewayCtlTokenFile, MomoAPIURL                                                                           string
 	Runtime
 }
 
@@ -80,7 +81,7 @@ func Load() (Settings, error) {
 	var s Settings
 	for key, dst := range map[string]*string{
 		"DATA_DIR": &s.DataDir, "SECRETS_DIR": &s.SecretsDir, "FRONTEND_DIST_DIR": &s.FrontendDistDir,
-		"AGH_ENV_PATH": &s.AGHEnvPath, "UNIFI_ENV_PATH": &s.UnifiEnvPath, "IKUAI_ENV_PATH": &s.IkuaiEnvPath, "OPENWRT_ENV_PATH": &s.OpenWrtEnvPath,
+		"AGH_ENV_PATH": &s.AGHEnvPath, "UNIFI_ENV_PATH": &s.UnifiEnvPath, "IKUAI_ENV_PATH": &s.IkuaiEnvPath, "OPENWRT_ENV_PATH": &s.OpenWrtEnvPath, "ASUS_ENV_PATH": &s.ASUSEnvPath,
 	} {
 		if v := env(key); v != "" {
 			abs, err := filepath.Abs(v)
@@ -96,6 +97,7 @@ func Load() (Settings, error) {
 	s.UnifiEnvPath = fallback(s.UnifiEnvPath, filepath.Join(s.SecretsDir, "unifi.env"))
 	s.IkuaiEnvPath = fallback(s.IkuaiEnvPath, filepath.Join(s.SecretsDir, "ikuai.env"))
 	s.OpenWrtEnvPath = fallback(s.OpenWrtEnvPath, filepath.Join(s.SecretsDir, "openwrt.env"))
+	s.ASUSEnvPath = fallback(s.ASUSEnvPath, filepath.Join(s.SecretsDir, "asus.env"))
 	s.AGHEnvPath = fallback(s.AGHEnvPath, filepath.Join(s.SecretsDir, "agh.env"))
 	s.Listen = fallback(env("PANEL_LISTEN"), ":"+fallback(env("PORT"), "8080"))
 	s.AdminToken = fallback(env("ADMIN_TOKEN"), env("ADMIN_AUTH_TOKEN"))
@@ -113,6 +115,7 @@ func Load() (Settings, error) {
 	s.DDNSAutoSync = enabled("DDNS_AUTO_SYNC")
 	s.ACMEAutoRenew = enabled("ACME_AUTO_RENEW")
 	s.TrafficCollectorEnabled = enabled("TRAFFIC_COLLECTOR_ENABLED")
+	s.SysUpdateKernelEnabled = enabled("SYSUPDATE_KERNEL_ENABLED")
 	s.GithubProxyPrefix = env("GITHUB_PROXY_PREFIX")
 	s.GatewayCtlTokenFile = fallback(env("GATEWAY_CTL_TOKEN_FILE"), "/run/secrets/gateway-ctl/token")
 	s.MomoAPIURL = baseURL(fallback(env("MOMO_API_URL"), env("GATEWAY_API_URL")))

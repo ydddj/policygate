@@ -16,7 +16,7 @@ COPY gateway/internal ./internal
 COPY gateway/pkg ./pkg
 ARG TARGETOS
 ARG TARGETARCH
-ARG AGENT_VERSION=2.5.0
+ARG AGENT_VERSION=2.6.0
 ARG POLICYGATE_VERSION=${AGENT_VERSION}
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
@@ -33,9 +33,11 @@ ARG SINGBOX_VERSION=1.14.9
 ARG SINGBOX_SHA256
 RUN sh /tmp/fetch-singbox.sh
 
-# AIO accepts repository pins only. Stack builds also accept custom digests.
+# Both stack gateway and AIO builds prefer repository pins and accept explicit
+# official digests for unlisted releases without allowing pin overrides.
 FROM --platform=$BUILDPLATFORM singbox-fetcher AS aio-kernel
 ARG SINGBOX_VERSION=1.14.9
+ARG SINGBOX_SHA256
 RUN sh /tmp/fetch-singbox.sh
 
 FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS nexttrace-fetcher

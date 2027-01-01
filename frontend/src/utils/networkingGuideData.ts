@@ -464,7 +464,7 @@ export const TOPOLOGY_MODES: TopologyModeSpec[] = [
 ];
 
 export const ROUTER_CAPABILITY_BANNER =
-  "数据面组网（旁路由 / PBR）完整支持全部 6 类路由器；控制面设备同步已原生支持 UniFi（设备同步 + DDNS 读取 WAN IP）、爱快 iKuai（3.x/4.x 只读设备名同步）与 OpenWrt（纯 Go SSH 只读设备名同步，零插件通吃衍生固件），所有路由均可用手动设备别名 + conn-agent 容器归因。";
+  "数据面组网（旁路由 / PBR）完整支持全部 6 类路由器；控制面设备同步已原生支持 UniFi（设备同步 + DDNS 读取 WAN IP）、爱快 iKuai（3.x/4.x 只读设备名同步）、OpenWrt（纯 Go SSH 只读设备名同步，零插件通吃衍生固件）与华硕路由器（ASUSWRT / Merlin / KoolShare / AiMesh，支持纯 Go SSH 与 HTTP(S) WebUI 免开 SSH 只读同步），所有路由均可用手动设备别名 + conn-agent 容器归因。";
 
 export const ROUTER_GUIDES: RouterGuideSpec[] = [
   {
@@ -1033,7 +1033,7 @@ openssl rand -hex 32 > ./secrets/gateway-ctl.token && chmod 600 ./secrets/gatewa
   },
   {
     title: "3. 切换容器（短暂窗口，数据无损）",
-    detail: "默认拉取 GHCR 2.5.0 预构建镜像，无需编译（ARM64 实测约 17 秒）。本地源码构建可在 up -d 后加 --build。停止单容器 AIO 释放 :53 / :8080 / :7895 端口，立即拉起双容器分离栈（gateway + panel），保留原有 ./data 与 ./secrets。",
+    detail: "默认拉取 GHCR 2.6.0 预构建镜像，无需编译（ARM64 实测约 17 秒）。本地源码构建可在 up -d 后加 --build。停止单容器 AIO 释放 :53 / :8080 / :7895 端口，立即拉起双容器分离栈（gateway + panel），保留原有 ./data 与 ./secrets。",
     cmd: `docker compose -f docker-compose.stack.yml --env-file .env.stack pull &&
 docker compose -f docker-compose.aio.yml --env-file .env.aio down &&
 docker compose -f docker-compose.stack.yml --env-file .env.stack up -d`,
