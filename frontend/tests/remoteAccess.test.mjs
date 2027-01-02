@@ -28,6 +28,7 @@ import {
   evaluateDdnsFamilyStatus,
   evaluateDdnsTakeoverGuard,
   evaluateUnifiWanOption,
+  findOrphanedEndpointDevices,
   formatBlockingReasonGuide,
   formatConflictBanner,
   getDnsProviderLabel,
@@ -2886,4 +2887,83 @@ test("allowed_gateway_ports parser, payload builder, draft round-trip, and finge
   const badBuilt = buildRemoteAccessUpdatePayload(draftCollide, 1, SAMPLE_DEVICES);
   assert.equal(badBuilt.ok, false);
   assert.ok(badBuilt.errors.some((e) => e.includes("8443")));
+});
+
+test("Orphaned devices and narrowed client targets do not deadlock remote access save", () => {
+  const state = makeBaseState();
+  // Existing grant had ["surge", "clash"], now policy narrowed iphone-pro to ["surge"] only
+  const narrowedDevices = {
+    "iphone-pro": { name: "iPhone Pro", clients: ["surge"], wg_conf: "" },
+  };
+  const form = stateToRemoteAccessDraft(state);
+  const builtNarrowed = buildRemoteAccessUpdatePayload(form, state.draft.revision, narrowedDevices);
+  assert.equal(builtNarrowed.ok, true);
+  if (builtNarrowed.ok) {
+    assert.deepEqual(builtNarrowed.payload.grants[0].targets, ["surge"]);
+  }
+
+  // Existing grant had ["clash"] only, policy switched device to ["surge"] only -> intersects to empty, falls back to ["surge"]
+  state.draft.grants[0].targets = ["clash"];
+  const formSwitched = stateToRemoteAccessDraft(state);
+  const builtSwitched = buildRemoteAccessUpdatePayload(formSwitched, state.draft.revision, narrowedDevices);
+  assert.equal(builtSwitched.ok, true);
+  if (builtSwitched.ok) {
+    assert.deepEqual(builtSwitched.payload.grants[0].targets, ["surge"]);
+  }
+
+  // Orphaned device (deleted from policy) is detected, rejected while enabled, and allowed when disabling
+  const formWithOrphan = stateToRemoteAccessDraft(state);
+  formWithOrphan.endpoints[0].selected_devices = ["iphone-pro", "deleted-device"];
+  assert.deepEqual(findOrphanedEndpointDevices(formWithOrphan.endpoints[0].selected_devices, narrowedDevices), [
+    "deleted-device",
+  ]);
+  const enabledOrphan = buildRemoteAccessUpdatePayload(formWithOrphan, state.draft.revision, narrowedDevices);
+  assert.equal(enabledOrphan.ok, false);
+  if (!enabledOrphan.ok) {
+    assert.ok(enabledOrphan.errors.some((e) => e.includes("deleted-device")));
+  }
+  const disabledOrphan = buildRemoteAccessUpdatePayload(
+    { ...formWithOrphan, enabled: false },
+    state.draft.revision,
+    narrowedDevices
+  );
+  assert.equal(disabledOrphan.ok, true);
+});
+
+test("Unpublished Mode B production cert suppresses pending_delivery retry loop", () => {
+  const nowMs = Date.parse("2026-12-14T12:00:00Z");
+  const unpublished = evaluateAcmeEnvStatus(
+    {
+      environment: "production",
+      status: "delivery_pending",
+      fqdn: "home.example.test",
+      has_account: true,
+      account_registered_at: "2026-12-14T10:00:00Z",
+      active_generation: "acme-prod-20261214100000-eeeeeeee",
+      by_fqdn_count: 1,
+      leaf_sha256: "e".repeat(64),
+      not_before: "2026-12-14T10:00:00Z",
+      not_after: "2027-03-14T10:00:00Z",
+      total_lifetime_days: 90,
+      days_remaining: 89,
+      cert_valid: true,
+      gateway_installed_sha256: "",
+      gateway_installed_generation: "",
+      pending_delivery_generation: "acme-prod-20261214100000-eeeeeeee",
+      delivery_next_retry_at: "2026-12-14T12:05:00Z",
+      next_allowed_at: null,
+      consecutive_failures: 0,
+      circuit_open: false,
+      circuit_reason: "",
+      last_error_code: "",
+      last_error_message: "",
+      last_attempt_at: null,
+      last_success_at: null,
+    },
+    { nowMs, activeManagedSameFqdn: false }
+  );
+  assert.equal(unpublished.statusBadge.tone, "ok");
+  assert.equal(unpublished.statusBadge.label, "证书有效");
+  assert.equal(unpublished.gatewayAlignment.status, "not_published");
+  assert.equal(unpublished.gatewayAlignment.canRetryDelivery, false);
 });
